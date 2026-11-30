@@ -8,6 +8,9 @@ import { allowsTool, canUseMcpServer, parseToolScope, type ToolIdentity } from "
 import { ASK_USER_TOOL, formatQuestionAnswers, MAX_OPTIONS, MAX_QUESTIONS, parseAskQuestions } from "../../shared/ask-question.ts";
 import { CALL_TOOL, directoryCallTarget, isDirectoryTool } from "../mcp-directory.ts";
 import { REMOTE_MCP_STARTUP_MS } from "../mcp-http.ts";
+import { modelVisible, withUiExtension } from "../mcp-app-observer.ts";
+import { mcpContentToPiContent, type PiToolContent } from "../mcp-tool-content.ts";
+import { AGENTS_TOOL_TIMEOUT_SECONDS } from "./agents-tool-limit.ts";
 
 interface McpServerDef {
   command: string;
@@ -16,6 +19,8 @@ interface McpServerDef {
   /** "local-computer" marks the user's real desktop: every tool on it is gated behind a permission card. */
   scope?: string;
   directory?: boolean;
+  /** How long a command server gets to start; MCP_STARTUP_TIMEOUT_MS when absent. */
+  startupMs?: number;
 }
 
 interface McpConfig {
@@ -31,20 +36,26 @@ interface McpTool {
   name: string;
   description?: string;
   inputSchema?: unknown;
+  outputSchema?: unknown;
+  annotations?: unknown;
+  /** `_meta.ui` decides whether a tool is model-visible and whether it has an app; kept so this
+   * client filters app-only tools and preserves the app payload for the host, as the gate does. */
+  _meta?: unknown;
 }
 
-interface McpTextContent {
-  type: "text";
-  text: unknown;
+interface McpCallResult {
+  content?: unknown;
+  structuredContent?: unknown;
+  isError?: boolean;
+  _meta?: unknown;
 }
 
-interface McpImageContent {
-  type: "image";
-  data: unknown;
-  mimeType: unknown;
+interface ConvertedMcpResult {
+  content: PiToolContent[];
+  isError: boolean;
+  structuredContent?: unknown;
+  _meta?: Record<string, unknown>;
 }
-
-type PiToolContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 
 interface PiToolContext {
   ui: {
@@ -68,7 +79,7 @@ interface PiToolDefinition {
     signal: AbortSignal | undefined,
     onUpdate: unknown,
     context: PiToolContext,
-  ): Promise<{ content: PiToolContent[]; details: Record<string, never> }>;
+  ): Promise<{ content: PiToolContent[]; details: Record<string, unknown>; structuredContent?: unknown; isError?: boolean }>;
 }
 
 /** The slice of Pi 0.84's ExtensionAPI this standalone file uses; the user's installed Pi supplies it. */
@@ -80,12 +91,18 @@ interface PiExtensionApi {
 }
 
 const MCP_STARTUP_TIMEOUT_MS = 8_000;
-const MCP_TOOL_TIMEOUT_MS = 10 * 60_000;
+const MCP_TOOL_TIMEOUT_MS = AGENTS_TOOL_TIMEOUT_SECONDS * 1000;
 const MCP_MAX_LIST_PAGES = 100;
 const MCP_MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const TOOL_OUTPUT_MAX_BYTES = 50 * 1024;
 const TOOL_OUTPUT_MAX_LINES = 2_000;
 const TOOL_NAME_MAX_LENGTH = 64;
+const SHELL_DEFAULT_TIMEOUT_SECONDS = 120;
+const SHELL_MAX_TIMEOUT_SECONDS = 900;
+
+/** A server answered with a JSON-RPC error (as opposed to timing out or aborting), so a capability
+ * it refused can be retried without it. */
+class McpRequestRefused extends Error {}
 
 export class StdioMcp {
   private child: ChildProcessWithoutNullStreams;
@@ -94,13 +111,16 @@ export class StdioMcp {
   private disposed = false;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private readonly remote: boolean;
+  private readonly startupMs: number;
   private listDeadline: number | undefined;
 
   constructor(def: McpServerDef) {
     this.remote = def.directory === true;
+    this.startupMs = typeof def.startupMs === "number" && Number.isFinite(def.startupMs) && def.startupMs > 0 ? def.startupMs : MCP_STARTUP_TIMEOUT_MS;
     this.child = spawn(def.command, def.args ?? [], {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, ...def.env },
+      windowsHide: true,
     });
     this.child.stderr.on("data", () => {
       /* best-effort drain so a chatty server never blocks */
@@ -148,7 +168,7 @@ export class StdioMcp {
       if (typeof msg.id === "number" && this.pending.has(msg.id)) {
         const p = this.pending.get(msg.id)!;
         this.pending.delete(msg.id);
-        if (msg.error) p.reject(new Error(msg.error.message ?? "MCP error"));
+        if (msg.error) p.reject(new McpRequestRefused(msg.error.message ?? "MCP error"));
         else p.resolve(msg.result);
         continue;
       }
@@ -218,25 +238,36 @@ export class StdioMcp {
     this.write({ jsonrpc: "2.0", method, params });
   }
 
-  async init(): Promise<void> {
-    const budget = this.remote ? REMOTE_MCP_STARTUP_MS : MCP_STARTUP_TIMEOUT_MS;
+  /** `advertiseUi` adds the MCP Apps extension to the handshake (the same `withUiExtension` the
+   * gate and the chat client use), so a server that adapts to the client capability sends its app
+   * `_meta`. A server that refuses the extension is reconnected without it, exactly as the gate
+   * does, so a strict server keeps working. */
+  async init(advertiseUi = false): Promise<void> {
+    const budget = this.remote ? REMOTE_MCP_STARTUP_MS : this.startupMs;
     this.listDeadline = this.remote ? Date.now() + budget : undefined;
-    await this.call(
-      "initialize",
-      {
-        protocolVersion: "2024-11-05",
-        capabilities: {},
-        clientInfo: { name: "openmausbot-pi", version: "1" },
-      },
-      budget,
-    );
+    const handshake = {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "openmausbot-pi", version: "1" },
+    };
+    if (advertiseUi) {
+      try {
+        await this.call("initialize", withUiExtension(handshake), budget);
+      } catch (err) {
+        // Only a server that refused the extension is retried; a timeout must not double the budget.
+        if (!(err instanceof McpRequestRefused)) throw err;
+        await this.call("initialize", handshake, budget);
+      }
+    } else {
+      await this.call("initialize", handshake, budget);
+    }
     this.notify("notifications/initialized");
   }
 
   async listTools(): Promise<McpTool[]> {
     const tools: McpTool[] = [];
     const seenCursors = new Set<string>();
-    const deadline = this.listDeadline ?? Date.now() + MCP_STARTUP_TIMEOUT_MS;
+    const deadline = this.listDeadline ?? Date.now() + this.startupMs;
     let cursor: string | undefined;
     for (let page = 0; page < MCP_MAX_LIST_PAGES; page += 1) {
       const remainingMs = Math.max(1, deadline - Date.now());
@@ -255,34 +286,33 @@ export class StdioMcp {
     throw new Error(`MCP tools/list exceeded ${MCP_MAX_LIST_PAGES} pages`);
   }
 
-  /** Text is bounded so a remote server cannot flood the model context. */
-  async callTool(name: string, args: unknown, signal?: AbortSignal): Promise<{ content: PiToolContent[]; isError: boolean }> {
+  /** Text is bounded so a remote server cannot flood the model context. Every content kind is
+   * converted (never silently dropped), and `structuredContent`/`_meta` ride along for the host. */
+  async callTool(name: string, args: unknown, signal?: AbortSignal): Promise<ConvertedMcpResult> {
     const res = (await this.call(
       "tools/call",
       { name, arguments: args ?? {} },
       MCP_TOOL_TIMEOUT_MS,
       signal,
-    )) as { content?: unknown; isError?: boolean } | undefined;
-    const rawContent = Array.isArray(res?.content) ? res.content : [];
-    const text = rawContent
-      .filter((c): c is McpTextContent => Boolean(c) && (c as { type?: unknown }).type === "text")
-      .map((c) => String(c.text ?? ""))
+    )) as McpCallResult | undefined;
+    const converted = mcpContentToPiContent(res?.content);
+    const text = converted
+      .filter((c): c is { type: "text"; text: string } => c.type === "text")
+      .map((c) => c.text)
       .join("\n");
-    const images = rawContent
-      .filter(
-        (c): c is McpImageContent =>
-          Boolean(c) &&
-          (c as { type?: unknown }).type === "image" &&
-          typeof (c as McpImageContent).data === "string" &&
-          typeof (c as McpImageContent).mimeType === "string",
-      )
-      .map((c) => ({ type: "image" as const, data: String(c.data), mimeType: String(c.mimeType) }));
-    const unsupported = rawContent.length - rawContent.filter((c) => (c as { type?: unknown })?.type === "text").length - images.length;
-    let boundedText = truncateToolText(text || (images.length ? "" : "(empty result)"));
-    if (unsupported > 0) boundedText += `${boundedText ? "\n" : ""}[${unsupported} unsupported MCP content item(s) omitted]`;
+    const images = converted.filter((c): c is { type: "image"; data: string; mimeType: string } => c.type === "image");
+    // A structured result without content blocks is shown as its JSON, so the model sees it too.
+    const fallback = res?.structuredContent !== undefined
+      ? JSON.stringify(res.structuredContent, null, 2)
+      : "(empty result)";
+    const boundedText = truncateToolText(text || (images.length ? "" : fallback));
     return {
       content: [...(boundedText ? [{ type: "text" as const, text: boundedText }] : []), ...images],
       isError: Boolean(res?.isError),
+      ...(res?.structuredContent !== undefined ? { structuredContent: res.structuredContent } : {}),
+      ...(res?._meta && typeof res._meta === "object" && !Array.isArray(res._meta)
+        ? { _meta: res._meta as Record<string, unknown> }
+        : {}),
     };
   }
 
@@ -592,11 +622,26 @@ export default async function (pi: PiExtensionApi): Promise<void> {
   let enforcementFailed = false;
   const clients: StdioMcp[] = [];
   const serverEntries = Object.entries(config.mcpServers ?? {}).filter(([name]) => scope === undefined || canUseMcpServer(scope, name));
+  const allowed = (name: string) => scope === undefined || (directoryTools.has(name)
+    ? canUseMcpServer(scope, directoryTools.get(name)!)
+    : allowsTool(scope, identities.get(name) ?? { kind: "native", name }));
+
+  pi.on("tool_call", (event) => {
+    if (scope !== undefined && (enforcementFailed || typeof event?.toolName !== "string" || !allowed(event.toolName))) {
+      return { block: true, reason: "Tool selection excludes this tool" };
+    }
+    if (event?.toolName !== "bash" && event?.toolName !== "powershell") return;
+    const input = event.input;
+    if (!input || typeof input !== "object" || Array.isArray(input)) return;
+    const args = input as Record<string, unknown>;
+    // Pi 1.5 runs the mutated tool_call.input; its native shell timeout is seconds and has no default.
+    if (args.timeout === undefined) args.timeout = SHELL_DEFAULT_TIMEOUT_SECONDS;
+    if (typeof args.timeout !== "number" || !Number.isFinite(args.timeout) || args.timeout <= 0 || args.timeout > SHELL_MAX_TIMEOUT_SECONDS) {
+      return { block: true, reason: `Shell timeout must be in seconds, greater than 0 and at most ${SHELL_MAX_TIMEOUT_SECONDS}. Use 90 for 90 seconds, not 90000. Run longer services in the background and check them with bounded commands.` };
+    }
+  });
 
   if (scope !== undefined) {
-    const allowed = (name: string) => directoryTools.has(name)
-      ? canUseMcpServer(scope, directoryTools.get(name)!)
-      : allowsTool(scope, identities.get(name) ?? { kind: "native", name });
     const intersect = () => {
       if (enforcementFailed) throw new Error("Pi tool selection enforcement is unavailable");
       try {
@@ -617,7 +662,6 @@ export default async function (pi: PiExtensionApi): Promise<void> {
       }
     };
     for (const event of ["session_start", "session_switch", "model_select", "before_agent_start", "context"]) pi.on(event, () => { intersect(); });
-    pi.on("tool_call", (event) => !enforcementFailed && typeof event?.toolName === "string" && allowed(event.toolName) ? undefined : { block: true, reason: "Tool selection excludes this tool" });
     // Providers serialize tools before this hook, so the final payload is filtered too.
     pi.on("before_provider_request", (event, context) => {
       let selected = new Set<string>();
@@ -658,7 +702,7 @@ export default async function (pi: PiExtensionApi): Promise<void> {
       let client: StdioMcp | undefined;
       try {
         client = new StdioMcp(def);
-        await client.init();
+        await client.init(true);
         return { serverName, def, client, tools: await client.listTools() };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -680,6 +724,9 @@ export default async function (pi: PiExtensionApi): Promise<void> {
         process.stderr.write(`[openmausbot-pi-mcp] ${serverName}: skipped a tool with no valid name\n`);
         continue;
       }
+      // App-only tools (`_meta.ui.visibility: ["app"]`) are for the app's own view, never the model.
+      // The gate already removes them behind a gate; a directly mounted server is filtered here.
+      if (!modelVisible(tool)) continue;
       const toolName = tool.name;
       const identity: ToolIdentity = { kind: "mcp", server: serverName, name: toolName };
       const directoryTool = def.directory === true && isDirectoryTool(toolName);
@@ -695,7 +742,8 @@ export default async function (pi: PiExtensionApi): Promise<void> {
           async execute(_toolCallId, params, signal, _onUpdate, ctx) {
             const target = directoryTool ? directoryCallTarget(toolName, params) : toolName;
             if (scope !== undefined && (enforcementFailed
-              || (target !== undefined && !allowsTool(scope, { kind: "mcp", server: serverName, name: target })))) {
+              || (target !== undefined && !allowsTool(scope, { kind: "mcp", server: serverName, name: target },
+                (directoryTool && toolName === CALL_TOOL ? (params as { arguments?: unknown } | undefined)?.arguments : params) ?? {})))) {
               throw new Error("Tool selection excludes this tool");
             }
             // Host tools ask first through pi's native card (ctx.ui.confirm → extension_ui_request).
@@ -719,7 +767,15 @@ export default async function (pi: PiExtensionApi): Promise<void> {
               // Pi marks a custom tool failed only when execute throws.
               throw new Error(message || `MCP tool ${serverName}:${toolName} returned an error`);
             }
-            return { content: res.content, details: {} };
+            return {
+              content: res.content,
+              details: {
+                server: serverName,
+                tool: toolName,
+                ...(res._meta ? { meta: res._meta } : {}),
+              },
+              ...(res.structuredContent !== undefined ? { structuredContent: res.structuredContent } : {}),
+            };
           },
         });
         used.add(name);

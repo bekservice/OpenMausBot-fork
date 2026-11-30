@@ -2,6 +2,8 @@ import { useState } from "react";
 import { t } from "@/lib/i18n";
 import { CHAT_WIDTH_IDS, applyChatWidth, readChatWidth, type ChatWidthId } from "@/lib/chat-width";
 import { FONT_IDS, applyFont, readFont, type FontId } from "@/lib/fonts";
+import { setUsageIndicator, useComposerLayout } from "@/lib/composer-layout";
+import { USAGE_INDICATORS } from "../../shared/app-settings";
 import { parseSidebarToolsLayout, setSidebarToolsLayout, SIDEBAR_TOOLS_LAYOUTS, useSidebarToolsLayout } from "@/lib/sidebar-preferences";
 import { SettingRow } from "./SettingsPrimitives";
 import { Select } from "./Select";
@@ -9,7 +11,7 @@ import { Select } from "./Select";
 export function FontRow() {
   const [current, setCurrent] = useState<FontId>(readFont);
   return (
-    <SettingRow title={t("settings.font.title")} subtitle={t("settings.font.subtitle")}>
+    <SettingRow title={t("settings.font.title")} subtitle={t("settings.font.line")}>
       <Select size="sm" className="w-full max-w-[240px]"
         value={current}
         aria-label={t("settings.font.aria")}
@@ -31,7 +33,7 @@ export function FontRow() {
 export function ChatWidthRow() {
   const [current, setCurrent] = useState<ChatWidthId>(readChatWidth);
   return (
-    <SettingRow title={t("settings.chatWidth.title")} subtitle={t("settings.chatWidth.subtitle")}>
+    <SettingRow title={t("settings.chatWidth.title")} subtitle={t("settings.chatWidth.line")}>
       <Select size="sm" className="w-full max-w-[240px]"
         value={current}
         aria-label={t("settings.chatWidth.aria")}
@@ -61,6 +63,27 @@ export function SidebarToolsLayoutRow() {
       >
         {SIDEBAR_TOOLS_LAYOUTS.map((option) => (
           <option key={option} value={option}>{t(`sidebar.toolsLayout.${option}`)}</option>
+        ))}
+      </Select>
+    </SettingRow>
+  );
+}
+
+/** How a plan's usage shows beside the model: today's bars, or one ring for the chat's AI. */
+export function UsageIndicatorRow() {
+  const { usage } = useComposerLayout();
+  return (
+    <SettingRow title={t("settings.usageIndicator.title")} subtitle={t("settings.usageIndicator.line")}>
+      <Select size="sm" className="w-full max-w-[240px]"
+        value={usage}
+        aria-label={t("settings.usageIndicator.aria")}
+        onChange={(event) => {
+          const choice = USAGE_INDICATORS.find((option) => option === event.target.value);
+          if (choice) setUsageIndicator(choice);
+        }}
+      >
+        {USAGE_INDICATORS.map((option) => (
+          <option key={option} value={option}>{t(`settings.usageIndicator.${option}`)}</option>
         ))}
       </Select>
     </SettingRow>

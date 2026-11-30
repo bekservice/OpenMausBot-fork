@@ -197,11 +197,18 @@ describe("LentChromeDoors", () => {
     expect((await nextData(b)).toString()).toBe("still");
   });
 
-  it("a connection unused for the idle time is closed", async () => {
+  it("a connection unused for the idle time is closed, and stays open when idleMs is 0 (never)", async () => {
     const target = await echo();
     const { door } = make(joining(target.port), { idleMs: () => 50, sweepMs: 10 });
     const socket = await client(await door.door("s1"));
     await closed(socket);
+
+    const { door: neverIdle } = make(joining(target.port), { idleMs: () => 0, sweepMs: 10 });
+    const persistent = await client(await neverIdle.door("s2"));
+    await nextData(persistent);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    persistent.write("alive");
+    expect((await nextData(persistent)).toString()).toBe("alive");
   });
 
   it("guidance names the computer and what to do", () => {
@@ -210,7 +217,8 @@ describe("LentChromeDoors", () => {
     expect(text).toContain("open OpenMausBot on that Mac");
     expect(lentChromeGuidance("no-chrome", null)).toContain("chrome://inspect/#remote-debugging");
     const notLent = lentChromeGuidance("not-lent", null);
-    expect(notLent, "an older desktop has no switch").toContain("updating OpenMausBot there if the switch is missing");
-    expect(notLent, "or the way back to the built-in browser").toContain("switch this profile to Built-in under Settings → Browser profiles");
+    expect(notLent, "the app lends its Chrome by itself, and an older one needs updating").toContain("open OpenMausBot on their Mac or PC, which lends its Chrome by itself (updating OpenMausBot there if it is an older version)");
+    expect(notLent, "no switch to send the person to").not.toMatch(/turn on|Settings → MausBot Cloud/u);
+    expect(notLent, "or the way back to the built-in browser").toContain("switch this profile to Built-in under Settings → Desktops & browser");
   });
 });

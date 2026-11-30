@@ -1,8 +1,11 @@
 import { MentionText } from "./MentionText";
+import { parseAppLink } from "../../electron/app-link.mjs";
+import { openLocalApp } from "@/lib/local-apps";
 import type { MentionPeer } from "@/lib/mentions";
 import { createContext, Fragment, useContext, useMemo, useRef, type ReactNode } from "react";
 import { botOpensTo, openBot, openThread, useStore, type Action, type AppState, type Bot, type Group, type ThreadTarget } from "@/state/store";
 import { useShowThreads } from "@/lib/thread-preferences";
+import { useStoreRef } from "@/state/store-ref";
 import { t } from "@/lib/i18n";
 import { parseBotRefUrl, parseThreadRefUrl, resolveThreadRefAddress, splitThreadRefsForDisplay, type ThreadRefCandidate } from "@/lib/thread-refs";
 
@@ -57,13 +60,13 @@ export interface ThreadLinkTarget extends ThreadTarget {
 }
 
 export function ThreadLink({ target, ambiguous, children }: { target: ThreadLinkTarget; ambiguous: boolean; children?: ReactNode }) {
-  const { state, dispatch } = useStore();
+  const store = useStoreRef();
   const showThreads = useShowThreads();
   return (
     <button
       type="button"
       data-thread-link={target.threadId}
-      onClick={() => openThread(dispatch, target, state, showThreads)}
+      onClick={() => openThread(store.dispatch, target, store.state(), showThreads)}
       title={ambiguous ? t("chat.openThreadOn", { title: target.title, name: target.botName }) : t("chat.openThread", { title: target.title })}
       className="inline break-words text-start text-accent underline decoration-accent/40 hover:decoration-accent"
     >
@@ -74,6 +77,12 @@ export function ThreadLink({ target, ambiguous, children }: { target: ThreadLink
 
 /** Security: a link from outside the app only navigates. */
 export function openChatLink(dispatch: (action: Action) => void, link: string, state: AppState, threadsShown: boolean): boolean {
+  const appId = parseAppLink(link)?.id;
+  if (appId) {
+    openLocalApp(appId);
+    dispatch({ type: "showPublishedApps" });
+    return true;
+  }
   const openOwner = (id: string) => {
     const bot = state.bots.find((candidate) => candidate.id === id);
     if (bot) {
@@ -97,12 +106,25 @@ export function openChatLink(dispatch: (action: Action) => void, link: string, s
   const address = parseThreadRefUrl(link);
   const ref = address ? resolveThreadRefAddress(collectThreadRefs(state.bots, state.groups), address) : null;
   if (ref) return openThread(dispatch, ref, state, threadsShown);
-  const owner = address?.botId ? openOwner(address.botId) : undefined;
-  if (owner) {
-    dispatch({ type: "notice", notice: { kind: "thread-gone", botName: owner.name } });
-  } else {
-    showLinkNotice(dispatch, state, { kind: "thread-gone", botName: null });
+  // A thread the loaded task lists do not know yet (a cold launch can open the link before every task list has
+  // landed) still exists on the server. Ask the pinned owner for exactly that thread: the server loads it or
+  // refuses the pair, so the transcript arrives without ever showing another chat's messages.
+  if (address?.botId) {
+    const group = state.groups.find((candidate) => candidate.id === address.botId && !candidate.dm);
+    if (group) {
+      dispatch({ type: "select", id: group.id });
+      dispatch({ type: "switchGroupTask", groupId: group.id, threadId: address.threadId });
+    } else if (state.bots.some((candidate) => candidate.id === address.botId)) {
+      openOwner(address.botId);
+      dispatch({ type: "switchTask", botId: address.botId, threadId: address.threadId });
+    } else {
+      showLinkNotice(dispatch, state, { kind: "thread-gone", botName: null });
+      return false;
+    }
+    dispatch({ type: "revealThread", threadId: address.threadId });
+    return true;
   }
+  showLinkNotice(dispatch, state, { kind: "thread-gone", botName: null });
   return false;
 }
 
