@@ -1,6 +1,7 @@
 import type { Message } from "@/state/store";
 import { formatElapsed } from "@/lib/working-time";
 import { t } from "@/lib/i18n";
+import { activityText } from "@/lib/activity-text";
 import { failedTurnCause } from "../../shared/failed-turn";
 import { isStoppedTurnName } from "../../shared/client-cancel";
 import { localDay } from "@/lib/transcript-derivations";
@@ -14,9 +15,10 @@ export type TranscriptItem =
   | { kind: "turn"; id: string; turnId: string; label: string; messages: Message[] };
 
 export function statusActivity(message: Message): { kind: "recovery" | "notice" | "stopped"; text: string } | null {
-  const name = message.kind === "activity" ? message.tool?.name : undefined;
-  if (name?.startsWith("recovery:")) return { kind: "recovery", text: name.slice("recovery:".length).trim() };
-  if (name?.startsWith("notice:")) return { kind: "notice", text: name.slice("notice:".length).trim() };
+  const tool = message.kind === "activity" ? message.tool : undefined;
+  const name = tool?.name;
+  if (name?.startsWith("recovery:")) return { kind: "recovery", text: activityText(tool!, name.slice("recovery:".length).trim()) };
+  if (name?.startsWith("notice:")) return { kind: "notice", text: activityText(tool!, name.slice("notice:".length).trim()) };
   if (name && isStoppedTurnName(name)) return { kind: "stopped", text: name.slice("stopped:".length).trim() };
   return null;
 }
@@ -32,7 +34,7 @@ export function isStatusActivity(message: Message): boolean {
 export function isToolStep(message: Message): message is Message & { tool: NonNullable<Message["tool"]> } {
   const tool = message.tool;
   if (message.kind !== "activity" || !tool) return false;
-  if (message.comm || message.threadRef || message.relay || message.dataResult || isStatusActivity(message)) return false;
+  if (message.comm || message.threadRef || message.relay || message.handoffRefused || message.checkBack || message.dataResult || isStatusActivity(message)) return false;
   return failedTurnCause(tool.name) === null;
 }
 
@@ -99,9 +101,25 @@ function settledTurnFolds(messages: Message[], folded: (message: Message, turnId
   return { byAnchorId, hiddenIds };
 }
 
+/** The text a member wrote just before its question card is what the card asks about, so it is part of the answer. */
+function askedAboutIds(messages: readonly Message[]): Set<string> {
+  const ids = new Set<string>();
+  let lastText: Message | undefined;
+  for (const message of messages) {
+    if (message.role === "user") lastText = undefined;
+    else if (message.kind === "text") lastText = message;
+    else if (message.kind === "options" && message.card?.requestType === "question" && lastText && lastText.from?.botId === message.from?.botId) {
+      ids.add(lastText.id);
+      lastText = undefined;
+    }
+  }
+  return ids;
+}
+
 /** A room shows a member's answer, not its working notes. */
 function assistantTurnFolds(messages: Message[]) {
-  return settledTurnFolds(messages, isNarration);
+  const askedAbout = askedAboutIds(messages);
+  return settledTurnFolds(messages, (message, turnId) => isNarration(message, turnId) && !askedAbout.has(message.id));
 }
 
 /** A conversation keeps the bot's own progress lines and folds only its finished tool steps. */
@@ -175,7 +193,7 @@ export function groupTranscript(messages: Message[]): TranscriptItem[] {
 
 const MAX_NAMES = 3;
 
-export function describeRun(messages: Message[], label: (tool: NonNullable<Message["tool"]>) => string = (tool) => tool.name): string {
+export function describeRun(messages: Message[], label: (tool: NonNullable<Message["tool"]>) => string = (tool) => tool.label ?? activityText(tool, tool.name)): string {
   const counts = new Map<string, number>();
   for (const message of messages) {
     const name = message.tool ? label(message.tool) : "";

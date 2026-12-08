@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import { describeRun, groupActivityRuns, groupTranscript, isRecoveryActivity, isToolStep, roomTurnFolds, statusActivity } from "./activity-runs";
+import { setLocale } from "./i18n";
+import { toolStepLabel } from "./tool-step-label";
 import type { Message } from "@/state/store";
 
 let seq = 0;
@@ -207,6 +209,23 @@ describe("describeRun", () => {
     );
   });
 
+  it("words a server notice in the person's language and leaves real tool names as they are", () => {
+    const resumed: Message = { ...tool("Resuming after a restart"), tool: { name: "Resuming after a restart", ok: true, nameCode: "chat.notice.resumingAfterRestart" } };
+    setLocale("pt-br");
+    try {
+      expect(describeRun([resumed, tool("Bash")])).toBe("Passos: 2 · Retomando após uma reinicialização, Bash");
+      expect(describeRun([resumed, tool("Bash")], toolStepLabel)).toBe("Passos: 2 · Retomando após uma reinicialização, Executar um comando");
+    } finally {
+      setLocale("en");
+    }
+    expect(describeRun([resumed, tool("Bash")])).toBe("2 steps · Resuming after a restart, Bash");
+  });
+
+  it("names a step by the line the harness wrote for it, not its raw tool name", () => {
+    const labelled: Message = { ...tool("mcp__agents__mcp_server"), tool: { name: "mcp__agents__mcp_server", ok: true, label: "Added MCP server linear · Turned on · Test: 3 tools" } };
+    expect(describeRun([labelled, tool("Bash")])).toBe("2 steps · Added MCP server linear · Turned on · Test: 3 tools, Bash");
+  });
+
   it("names steps by the label it is given, counting steps that read the same together", () => {
     const plain = ({ name }: { name: string }) => (name === "Bash" || name.includes(" ") ? "Run a command" : name);
     expect(describeRun([tool("Bash"), tool("ls -la"), tool("Edit")], plain)).toBe("3 steps · Run a command ×2, Edit");
@@ -270,6 +289,26 @@ describe("groupTranscript", () => {
     const { byTerminalId, hiddenIds } = roomTurnFolds([first, final]);
     expect([...hiddenIds]).toEqual([first.id]);
     expect(byTerminalId.get(final.id)).toMatchObject({ messages: [first] });
+  });
+
+  it("keeps a room member's text that a question card asks about: it is the answer, not a working note", () => {
+    const note = assistant("I'm researching handles.", "turn-q", false, 1_000);
+    const summary = assistant("Here is the long research summary with three handle options.", "turn-q", false, 2_000);
+    const asking = step("ask_user", "turn-q", 2_500);
+    const card: Message = { id: `c${++seq}`, at: 3_000, role: "bot", kind: "options",
+      card: { title: "Your bot has a question", subtitle: "Which handle?", options: ["A", "B"], requestId: "r1", requestType: "question", answered: "A" } } as Message;
+    const final = assistant("Going with A.", "turn-q", true, 4_000);
+    const { hiddenIds } = roomTurnFolds([note, summary, asking, card, final]);
+    expect(hiddenIds.has(summary.id)).toBe(false);
+    expect(hiddenIds.has(note.id)).toBe(true);
+  });
+
+  it("still folds the text before an approval card: an approval is about a step, not what was written", () => {
+    const note = assistant("I'll run the build.", "turn-p", false, 1_000);
+    const card: Message = { id: `c${++seq}`, at: 2_000, role: "bot", kind: "options",
+      card: { title: "Approval needed", options: ["Allow"], requestId: "r2", requestType: "permission", answered: "Allow" } } as Message;
+    const final = assistant("Built.", "turn-p", true, 3_000);
+    expect(roomTurnFolds([note, card, final]).hiddenIds.has(note.id)).toBe(true);
   });
 
   it("keeps every message visible until the turn settles", () => {

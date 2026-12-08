@@ -4,14 +4,35 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { EngineSetup, EngineUpdateNotice, installCommandFor, needsCli, needsSignIn } from "./EngineSetup";
 import { engineStatus } from "./ModelPickerFull";
-import { StoreProvider, type InstanceInfo } from "@/state/store";
+import { StoreProvider, type AppState, type InstanceInfo } from "@/state/store";
+import { StoreSourceContext, type StoreSource } from "@/state/store-context";
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("chooses the server installer even when the client has a different OS", () => {
+it("chooses the server installer when the client OS differs (remote or browser)", () => {
+  vi.stubGlobal("window", { ogb: { platform: "win32", remoteClient: { active: true }, openInstallTerminal: async () => true } });
+  expect(installCommandFor({ platform: "linux", command: { linux: "linux-install", win32: "windows-install" } })).toBe("linux-install");
   vi.stubGlobal("window", { ogb: { platform: "win32" } });
   expect(installCommandFor({ platform: "linux", command: { linux: "linux-install", win32: "windows-install" } })).toBe("linux-install");
   expect(installCommandFor({ platform: "linux", command: { win32: "windows-only" } })).toBeNull();
+});
+
+it("chooses the Windows installer on a local Windows desktop when the server is Windows too", () => {
+  vi.stubGlobal("window", {
+    ogb: { platform: "win32", remoteClient: { active: false }, openInstallTerminal: async () => true },
+  });
+  expect(installCommandFor({
+    platform: "win32",
+    command: {
+      darwin: "curl -fsSL https://cli.devin.ai/install.sh | bash",
+      linux: "curl -fsSL https://cli.devin.ai/install.sh | bash",
+      win32: "powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://static.devin.ai/cli/setup.ps1 | iex\"",
+    },
+  })).toContain("setup.ps1");
+  expect(installCommandFor({
+    platform: "win32",
+    command: { darwin: "curl", linux: "curl", win32: "powershell-install" },
+  })).toBe("powershell-install");
 });
 
 function instance(snapshot: InstanceInfo["snapshot"]): InstanceInfo {
@@ -66,7 +87,7 @@ describe("managed engine setup errors", () => {
     const markup = render(engine);
     expect(markup).toContain(reason);
     expect(markup).toContain('role="alert"');
-    expect(markup).toContain("Install official Antigravity");
+    expect(markup).toContain("Install Google Antigravity CLI");
     expect(engineStatus(engine)).toBe("Setup required");
     expect(markup).not.toMatch(/CLI not found|Not installed/);
   });
@@ -82,7 +103,7 @@ describe("managed engine setup errors", () => {
     const markup = render(engine);
     expect(engineStatus(engine)).toBe("Sign-in required");
     expect(markup).toContain("Sign in with Google");
-    expect(markup).not.toContain("Install official Antigravity");
+    expect(markup).not.toContain("Install Google Antigravity CLI");
   });
 });
 
@@ -98,7 +119,7 @@ describe("engines set up with a key in Settings", () => {
     };
     const markup = renderToStaticMarkup(createElement(StoreProvider, null, createElement(EngineSetup, { instance: engine })));
     expect(markup).toContain("Other (OpenAI-compatible) needs an API key");
-    expect(markup).toContain("Open API keys");
+    expect(markup).toContain("Open AI › Other services");
     expect(markup).not.toContain("Open install in Terminal");
     expect(markup).not.toContain("config.json");
   });
@@ -122,7 +143,7 @@ describe("engines set up with a key in Settings", () => {
     expect(missing).not.toContain("needs an API key");
     const keyless = renderToStaticMarkup(createElement(StoreProvider, null, createElement(EngineSetup, { instance: dsh({ state: "available", authenticated: false, version: "0.2.1" }) })));
     expect(keyless).toContain("DeepSeek Harness needs an API key");
-    expect(keyless).toContain("Open API keys");
+    expect(keyless).toContain('data-key-row="deepseek"');
     expect(keyless).not.toContain("Terminal");
     // No key is saved, so nothing was rejected.
     expect(keyless).not.toContain("rejected the saved key");
@@ -173,6 +194,65 @@ describe("install from Settings on the server", () => {
     expect(markup).toContain("npm install -g kimi-fixture");
   });
 
+  it("offers the vendor's own build on a machine without Node.js, and drops the Node.js line", () => {
+    const opencode = (server?: NonNullable<InstanceInfo["install"]>["server"]): InstanceInfo => ({
+      ...instance({ state: "unavailable", reason: "`opencode` CLI not found" }),
+      instanceId: "opencode",
+      driverKind: "opencodeGo",
+      displayName: "OpenCode",
+      install: {
+        command: { linux: "npm install -g opencode-ai", darwin: "npm install -g opencode-ai", win32: "npm install -g opencode-ai" },
+        needsNode: true,
+        ...(server ? { server } : {}),
+      },
+    });
+    const standalone = render(opencode({ standalone: { version: "1.19.4", downloadBytes: 79_667_571 } }));
+    expect(standalone).toContain("Install OpenCode here");
+    expect(standalone).not.toContain("Requires Node.js");
+    // No npm on the server, so no npm command to paste into a terminal.
+    expect(standalone).not.toContain("npm install -g opencode-ai");
+    // Decimal megabytes, as macOS and Windows show file sizes: 79,667,571 bytes is about 80 MB.
+    expect(standalone).toContain("About 80 MB download");
+    expect(render(opencode({ standalone: { version: "1.19.4", downloadBytes: 64_291_659 } }))).toContain("About 64 MB download");
+    const withNpm = render(opencode({ standalone: { version: "1.19.4", downloadBytes: 79_667_571 }, package: "opencode-ai" }));
+    expect(withNpm).toContain("Prefer a terminal?");
+    expect(withNpm).toContain("npm install -g opencode-ai");
+    const neither = render(opencode());
+    expect(neither).not.toContain("Install OpenCode here");
+    expect(neither).toContain("Requires Node.js");
+  });
+
+  it("finishes the app's own signed-out copy in the app, never in a terminal", () => {
+    const appCopy = (snapshot: InstanceInfo["snapshot"]): InstanceInfo => ({
+      ...instance(snapshot),
+      instanceId: "opencodeGo",
+      driverKind: "opencodeGo",
+      displayName: "OpenCode",
+      install: {
+        command: { linux: "npm install -g opencode-ai", darwin: "npm install -g opencode-ai", win32: "npm install -g opencode-ai" },
+        needsNode: true,
+        docsUrl: "https://opencode.ai/docs/",
+        server: { standalone: { version: "1.19.4", downloadBytes: 64_291_659 } },
+        appCopy: true,
+      },
+    });
+    const markup = render(appCopy({ state: "available", authenticated: false, version: "1.19.4" }));
+    expect(markup).toContain("OpenCode is installed");
+    expect(markup).toContain("free models");
+    expect(markup).toContain("Open AI › Other services");
+    expect(markup).toContain("Check again");
+    for (const line of ["Terminal", "terminal", "one-line installer", "npm install", "Install and sign in on the computer", "Sign in to OpenCode"]) {
+      expect(markup).not.toContain(line);
+    }
+    // A remote client's Settings has no keys, so it names the computer instead of offering the button.
+    vi.stubGlobal("window", { ogb: { platform: "linux", remoteClient: { active: true } } });
+    const remote = renderToStaticMarkup(createElement(StoreProvider, null, createElement(EngineSetup, { instance: appCopy({ state: "available", authenticated: false, version: "1.19.4" }) })));
+    expect(remote).toContain("on the computer running MausBot");
+    expect(remote).not.toContain("Open AI › Other services");
+    // Missing or broken, the app's copy is installed again from here.
+    expect(render(appCopy({ state: "unavailable", reason: "`opencode` version check failed." }))).toContain("Install OpenCode here");
+  });
+
   it("never offers an install when only sign-in is missing", () => {
     const markup = render(npmEngine({ state: "available", authenticated: false, version: "1.0.0" }));
     expect(markup).not.toContain("Install Kimi here");
@@ -201,7 +281,7 @@ describe("server device-code sign-in", () => {
     };
     const markup = renderToStaticMarkup(createElement(StoreProvider, null, createElement(EngineSetup, { instance: engine })));
     expect(markup).toContain("Continue with ChatGPT");
-    expect(markup).toContain("separate from MausBot Cloud and API billing");
+    expect(markup).toContain("separate from MausBot Cloud and from paying with an API key");
     expect(markup).not.toContain("codex login");
     expect(markup).not.toContain("Device-code login");
   });
@@ -258,29 +338,101 @@ describe("API-key engine setup", () => {
     return renderToStaticMarkup(createElement(StoreProvider, null, createElement(EngineSetup, { instance: engine })));
   };
 
-  it("sends a missing key to Settings → API keys, not to a config file", () => {
+  it("takes a missing key in place, in the same key row as Settings, not in a config file", () => {
     const html = render(keyEngine("grok", { state: "unavailable", reason: "No xAI API key — open Settings → API keys." }));
     expect(html).toContain("data-engine-setup-api-key");
     expect(html).toContain("Grok (API) needs an API key");
-    expect(html).toContain("Open API keys");
+    expect(html).toContain("Paste it here. It saves and checks itself");
+    expect(html).toContain('data-key-row="xai"');
+    expect(html).not.toContain("Open AI › Other services");
     expect(html).not.toContain("config.json");
   });
 
-  it("says so when the provider rejected the saved key", () => {
+  it("says so in the key row when the provider rejected the saved key", () => {
     const html = render(keyEngine("grok", { state: "available", authenticated: false, reason: "The provider rejected this key." }));
     expect(html).toContain("data-engine-setup-api-key");
-    expect(html).toContain("The provider rejected the saved key.");
-    expect(html).toContain("Open API keys");
+    expect(html).toContain("Didn&#x27;t work: The provider rejected this key.");
     expect(render(keyEngine("grok", { state: "unavailable" }))).not.toContain("rejected");
+  });
+
+  it("still sends an engine with no key row of its own to Settings → API keys", () => {
+    const html = render(keyEngine("openai-compat", { state: "unavailable" }));
+    expect(html).toContain("Open AI › Other services");
+    expect(html).not.toContain("data-key-row");
   });
 
   it("has no button on a remote client, whose settings hide the keys", () => {
     const html = render(keyEngine("openai-compat", { state: "unavailable" }), { platform: "darwin", remoteClient: { active: true } });
-    expect(html).toContain("on the computer running OpenMausBot");
-    expect(html).not.toContain("Open API keys");
+    expect(html).toContain("on the computer running MausBot");
+    expect(html).not.toContain("Open AI › Other services");
   });
 
   it("leaves CLI engines on their install card", () => {
     expect(render(instance({ state: "unavailable", reason: "`kimi` CLI not found" }))).not.toContain("data-engine-setup-api-key");
+  });
+});
+
+describe("Ollama setup", () => {
+  it("says why Ollama can't answer instead of asking for an API key", () => {
+    vi.stubGlobal("window", { ogb: { platform: "darwin" } });
+    const reason = "Ollama isn't running at http://127.0.0.1:11434. Open the Ollama app or run `ollama serve`.";
+    const ollama: InstanceInfo = {
+      instanceId: "openaiCompat", driverKind: "openai-compat", displayName: "Ollama", access: "api", serverKind: "ollama",
+      models: { default: "", options: [] }, snapshot: { state: "unavailable", reason },
+      install: { docsUrl: "https://openrouter.ai/keys", settings: "connections", signInCommand: "Save an OpenAI-compatible API key." },
+    };
+    const markup = renderToStaticMarkup(createElement(StoreProvider, null, createElement(EngineSetup, { instance: ollama })));
+    expect(markup).toContain("Ollama isn&#x27;t running at http://127.0.0.1:11434");
+    expect(markup).not.toContain("API key");
+  });
+
+  it("says it in the app's own words when the engine names the problem, with the command to run", () => {
+    vi.stubGlobal("window", { ogb: { platform: "darwin" } });
+    const ollama: InstanceInfo = {
+      instanceId: "openaiCompat", driverKind: "openai-compat", displayName: "Ollama", access: "api", serverKind: "ollama",
+      models: { default: "", options: [] },
+      snapshot: { state: "unavailable", reason: "Ollama has no models yet.", ollama: { state: "no-models", url: "http://127.0.0.1:11434" } },
+    };
+    const markup = renderToStaticMarkup(createElement(StoreProvider, null, createElement(EngineSetup, { instance: ollama })));
+    expect(markup).toContain('data-ollama-state="no-models"');
+    expect(markup).toContain("ollama pull llama3.2");
+    expect(markup).toContain("Check again");
+    expect(markup).not.toContain("Ollama has no models yet.");
+  });
+});
+
+describe("Claude's sign-in card", () => {
+  const claude = (extra: Partial<InstanceInfo> = {}): InstanceInfo => ({
+    instanceId: "claude", driverKind: "claudeAgent", displayName: "Claude", access: "subscription",
+    models: { default: "sonnet", options: [] }, snapshot: { state: "available", authenticated: false, version: "2.1.0" },
+    install: { command: { darwin: "x", linux: "x", win32: "x" }, signInCommand: "claude /login" }, ...extra,
+  } as InstanceInfo);
+  function render(engine: InstanceInfo, claudeSignIn?: "terminal" | "in-app"): string {
+    vi.stubGlobal("window", { ogb: { platform: "darwin" } });
+    const source: StoreSource = {
+      getState: () => ({ claudeSignIn } as AppState), subscribe: () => () => {}, dispatch: () => {},
+      refreshInstances: async () => {}, refreshModels: async () => {}, flushBotPatches: async () => null,
+    };
+    return renderToStaticMarkup(createElement(StoreProvider, null,
+      createElement(StoreSourceContext.Provider, { value: source }, createElement(EngineSetup, { instance: engine, intent: "cloud" }))));
+  }
+
+  it("at the computer itself, offers Terminal and the command, with no box for a code", () => {
+    const html = render(claude(), "terminal");
+    expect(html).toContain("Runs Claude Code on this computer.");
+    expect(html).toContain(">Sign in with Terminal</button>");
+    expect(html).toContain(">claude auth login</code>");
+    expect(html).toContain("Use an API key instead");
+    expect(html).not.toContain("<input");
+    expect(html).not.toContain("claude /login");
+  });
+
+  it("elsewhere, opens Claude's sign-in in two steps, also when the viewer's way is not known", () => {
+    for (const way of ["in-app", undefined] as const) {
+      const html = render(claude({ authentication: { method: "paste-code", signOut: true } }), way);
+      expect(html).toContain(">Open Claude sign-in</button>");
+      expect(html).toContain("This runs <code");
+      expect(html).not.toContain("Sign in with Terminal");
+    }
   });
 });

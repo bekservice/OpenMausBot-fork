@@ -6,10 +6,11 @@ import { cn } from "@/lib/cn";
 import { cloudFilesBridge, useCloudFiles } from "@/lib/cloud-files";
 import { activeLocale, t } from "@/lib/i18n";
 import type { LocaleKey } from "@/locales";
-import { useStore } from "@/state/store";
+import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useCaptionChrome } from "./DesktopCapabilities";
 import { Switch } from "./SettingsPrimitives";
+import { MENU_SHEET } from "./menu-recipe";
 
 const REFUSAL: Record<string, LocaleKey> = {
   "too-broad": "files.refusal.tooBroad", "app-data": "files.refusal.appData", "already-shared": "files.refusal.alreadyShared",
@@ -72,7 +73,7 @@ export function FilesView() {
 }
 
 function Unavailable() {
-  const { dispatch } = useStore();
+  const dispatch = useStoreDispatch();
   return <div className="flex flex-col items-start gap-3">
     <p className="text-[14px] text-ink">{t("files.unavailable")}</p>
     <button type="button" className="ui-button" onClick={() => dispatch(SETTINGS)}>{t("files.openSettings")}</button>
@@ -80,12 +81,13 @@ function Unavailable() {
 }
 
 function FilesPage({ bridge }: { bridge: CloudFilesBridge }) {
-  const { state: app, dispatch } = useStore();
+  const filesSuggest = useStoreSelector((s) => s.filesSuggest);
+  const dispatch = useStoreDispatch();
   const [state, setState] = useCloudFiles(bridge);
   const [ask, setAsk] = useState<Ask | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
-  const suggest = app.filesSuggest;
+  const suggest = filesSuggest;
   const ready = state !== null && state.phase !== "unavailable";
   useEffect(() => {
     if (!ready || !suggest) return;
@@ -211,7 +213,7 @@ function FolderMenu({ name, busy, onOpen, onStop }: { name: string; busy: boolea
   return <div ref={ref} className="relative shrink-0">
     <button type="button" aria-haspopup="menu" aria-expanded={open} aria-label={t("files.more", { name })}
       className="ui-icon-button hover:bg-control hover:text-ink" onClick={() => setOpen((value) => !value)}><MoreHorizontal size={16} /></button>
-    {open && <div role="menu" className="popover-surface absolute right-0 top-full z-40 mt-1 w-[220px] overflow-hidden rounded-xl border border-hairline/50 bg-card py-1.5 text-[13px] shadow-2xl shadow-black/50">
+    {open && <div role="menu" className={cn("absolute right-0 top-full z-40 mt-1 w-[220px] overflow-hidden text-[13px]", MENU_SHEET)}>
       {item(t("files.openHere"), onOpen)}
       {item(t("files.stop"), onStop, true)}
     </div>}

@@ -96,11 +96,52 @@ describe("My Cloud takes a routine", () => {
     expect(held.runs, "a run it has is never added twice").toHaveLength(1);
   });
 
+  it("with every bot it runs for, and only once they are all there", async () => {
+    const held = routinesHeld();
+    expect(moveItems(deps(HERE, { routines: () => routinesHeld([routine({ botIds: ["b1", "b2"] })]) }), new Set(["b1"])), "it waits for all its bots").toEqual([]);
+    const both = moveItems(deps(HERE, { routines: () => routinesHeld([routine({ botIds: ["b1", "b2"] })]) }), new Set(["b1", "b2"]))[0]!;
+    const one = moveItems(deps(HERE, { routines: () => routinesHeld([routine()]) }), new Set(["b1", "b2"]))[0]!;
+    expect(both.parts.def, "the bots are part of its definition").not.toBe(one.parts.def);
+    expect((await take(deps("/data", { routines: () => held }), itemKey.moved("routine", "r1"), routine({ botIds: ["b1", "gone"] }))).status).toBe(409);
+    const d = deps(mkdtempSync(join(tmpdir(), "omb-kinds-")), { routines: () => held });
+    (d.store as unknown as { bot: (id: string) => unknown }).bot = (id: string) => (["b1", "b2"].includes(id) ? { id } : undefined);
+    expect((await take(d, itemKey.moved("routine", "r1"), routine({ botIds: ["b1", "b2"] }))).status).toBe(200);
+    expect(held.routines[0]!.botIds).toEqual(["b1", "b2"]);
+  });
+
   it("only from its owner, only once its bot is there", async () => {
     const held = routinesHeld();
     expect((await take(deps("/data", { routines: () => held, owner: () => null }), itemKey.moved("routine", "r1"), routine())).status).toBe(403);
     expect((await take(deps("/data", { routines: () => held }), itemKey.moved("routine", "r1"), routine({ botId: "gone" }))).status).toBe(409);
     expect(held.routines).toEqual([]);
+  });
+});
+
+describe("My Cloud takes an app event", () => {
+  const appEvents = (service: { available: true } | { available: false; reason: "self-hosted" | "unavailable" }) => {
+    const adopted: string[] = [];
+    return { adopted, list: () => [], remove: async () => false, service: () => service,
+      adopt: async (record: { id: string }) => { adopted.push(record.id); return record as never; } };
+  };
+  const event = { id: "t1", botId: "b1", name: "Reply to email", prompt: "Draft a reply.", app: "gmail", event: "GMAIL_NEW_GMAIL_MESSAGE", config: {}, enabled: true };
+
+  it("refuses it for good while connected apps are not set up there, so the move goes on without it", async () => {
+    for (const reason of ["unavailable", "self-hosted"] as const) {
+      const there = appEvents({ available: false, reason });
+      const answer = await take(deps(HERE, { appEvents: () => there as never }), itemKey.moved("app-event", "t1"), event);
+      expect(answer).toMatchObject({ status: 409, body: { final: true } });
+      expect(answer.body.error).toMatch(/stays on the computer it came from/u);
+      expect(there.adopted).toEqual([]);
+    }
+  });
+
+  it("takes it where connected apps are set up, and a refusal that may pass is not final", async () => {
+    const there = appEvents({ available: true });
+    expect((await take(deps(HERE, { appEvents: () => there as never }), itemKey.moved("app-event", "t1"), event)).status).toBe(200);
+    expect(there.adopted).toEqual(["t1"]);
+    const notYet = await take(deps(HERE), itemKey.moved("app-event", "t1"), event);
+    expect(notYet.status).toBe(503);
+    expect(notYet.body.final).toBeUndefined();
   });
 });
 
@@ -150,6 +191,18 @@ describe("My Cloud sets a bot's move-only fields", () => {
     expect(d.patched.at(-1)![1]).toEqual({ hidden: true, chiefOfStaff: false });
     expect((await take(d, "bot:b1", { soul: "not a move field" })).status).toBe(400);
     expect((await take(d, "bot:nobody", { pinned: true })).status).toBe(409);
+  });
+
+  it("this computer answers a bot's record with its own name, which a MausBot that moves is named for when the place it goes keeps its own (email 1a1c22b6)", async () => {
+    const before = process.env.OMB_ENVIRONMENT_LABEL;
+    process.env.OMB_ENVIRONMENT_LABEL = "Amits-MacBook-Pro.local";
+    try {
+      const answer = await ask(deps("/data"), "GET", `?key=${encodeURIComponent("bot:b1")}`);
+      expect(answer).toMatchObject({ status: 200, body: { computer: "Amits-MacBook-Pro" } });
+      expect((await ask(deps("/data"), "PUT", "", { v: 1, key: "bot:b1", dataDir: HERE, record: { pinned: true }, computer: "x".repeat(121) })).status).toBe(400);
+    } finally {
+      if (before === undefined) delete process.env.OMB_ENVIRONMENT_LABEL; else process.env.OMB_ENVIRONMENT_LABEL = before;
+    }
   });
 });
 
