@@ -30,6 +30,14 @@ case "$*" in
   *) echo "unexpected docker invocation: $*" >&2; exit 64 ;;
 esac
 `;
+const FAKE_SSH = `#!/bin/sh
+if [ "$1" = "-F" ]; then shift 2; fi
+case "$*" in
+  "-O check -- old-vps"|"-O check -- new-vps") exit 255 ;;
+  "-o BatchMode=yes -o PermitLocalCommand=no -T -- old-vps true"|"-o BatchMode=yes -o PermitLocalCommand=no -T -- new-vps true") exit 0 ;;
+  *) echo "unexpected fixture SSH command: $*" >&2; exit 64 ;;
+esac
+`;
 const OLD_VPS_CONTAINER = JSON.stringify([{
   Id: "c".repeat(64), Name: "/__NAME__", Image: `sha256:${"d".repeat(64)}`,
   Config: { Image: "localhost/openmausbot/cua-local-vm:driver-0.20.0-v5", Env: ["VNC_PW=fixture"],
@@ -102,6 +110,7 @@ describe.skipIf(process.platform === "win32")("a bot's old desktop after an app 
     const proc = spawn(process.execPath, ["--import", pathToFileURL(join(ROOT, "server/testing/group-local-vm-hooks.mjs")).href,
       "--import", pathToFileURL(join(ROOT, "server/testing/desktop-parent.mjs")).href, join(ROOT, "server/index.ts")], {
       cwd: ROOT, env: {
+        ...(process.env.NODE_COMPILE_CACHE ? { NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE } : {}),
         PATH: dirname(process.execPath), ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
         HOME: home, USERPROFILE: home, OMB_DATA_DIR: data,
         APPDATA: join(home, "appdata"), LOCALAPPDATA: join(home, "localappdata"),
@@ -118,7 +127,7 @@ describe.skipIf(process.platform === "win32")("a bot's old desktop after an app 
       if (proc.exitCode !== null) throw new Error(`server exited during boot:\n${output}`);
       try { return (await fetch(base + "/api/health")).ok; } catch { return false; }
     }, Boolean, "the server starting");
-    // Chief first makes the seeded bot its team's Chief, which answers a teammate's failed run with a Team incidents turn
+    // Chief first makes the seeded bot its team's Chief, which answers a teammate's failed run with a Problems to look at turn
     // of its own that quotes the failed request, on this computer: dumpFor would take it for the turn under test. Stepped
     // down, each dump is the test's own. Only the first boot finds it a Chief.
     const seeded = (await apiOk("GET", "/api/bots?messages=0")).bots.find((bot: any) => bot.chiefOfStaff);
@@ -147,6 +156,7 @@ describe.skipIf(process.platform === "win32")("a bot's old desktop after an app 
     writeFileSync(join(home, "static", "assets", "test.css"), "body{}");
     writeFileSync(join(fakeBin, "docker"), FAKE_DOCKER, { mode: 0o755 });
     chmodSync(join(fakeBin, "docker"), 0o755);
+    writeFileSync(join(fakeBin, "ssh"), FAKE_SSH, { mode: 0o755 });
     writeFileSync(join(fakeBin, "vps-container.json"), OLD_VPS_CONTAINER);
     // This computer's own desktop is on offer, as on a Mac with computer control turned on.
     mkdirSync(join(home, "user-data"), { recursive: true });

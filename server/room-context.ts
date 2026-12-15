@@ -1,6 +1,7 @@
 import type { ModelCatalog } from "./contracts.ts";
 import { contextWindowFor } from "./context-budget.ts";
 import { sessionIdlePolicy } from "./drivers/session-idle.ts";
+import { serverLine } from "./server-lines.ts";
 
 export const DEFAULT_ROOM_COMPACT_AT = 0.9;
 
@@ -13,7 +14,7 @@ export function roomCompactTokens(window: number, settings: { autoCompact?: bool
   return value < 1 ? Math.floor(window * value) : Math.floor(value);
 }
 
-type Measured = RoomMemberContext & { instanceId?: string; at: number };
+type Measured = RoomMemberContext & { instanceId?: string; at: number; planHandoffWritten?: boolean; planHandoffOffered?: boolean };
 
 export type RoomContextClock = {
   idleMs?: number;
@@ -24,10 +25,8 @@ export type RoomContextClock = {
 
 type RoomReset = { reason: "requested" | "threshold"; percent: number };
 
-export function roomResetNote(name: string, reset: RoomReset): string {
-  return reset.reason === "requested"
-    ? `compacted ${name}'s context (${reset.percent}% full): fresh session with the room's recent messages`
-    : `${name}'s context was ${reset.percent}% full: compacted to a fresh session with the room's recent messages`;
+export function roomResetNote(name: string, reset: RoomReset, language?: string): string {
+  return serverLine(language, reset.reason === "requested" ? "server.rooms.compactedRequested" : "server.rooms.compactedThreshold", { bot: name, percent: reset.percent });
 }
 
 export class RoomContextTracker {
@@ -51,6 +50,8 @@ export class RoomContextTracker {
       tokens: Math.trunc(tokens),
       window: contextWindowFor(model, catalog, reading?.window),
       ...(previous?.compactRequested ? { compactRequested: true as const } : {}),
+      ...(previous?.planHandoffWritten ? { planHandoffWritten: true } : {}),
+      ...(previous?.planHandoffOffered ? { planHandoffOffered: true } : {}),
       ...(instanceId ? { instanceId } : {}),
       at: this.now(),
     };
@@ -66,6 +67,16 @@ export class RoomContextTracker {
     return true;
   }
 
+  planHandoffNeeded(threadId: string, botId: string): boolean {
+    const current = this.live(threadId, botId);
+    return Boolean(current?.compactRequested && !current.planHandoffWritten);
+  }
+
+  planHandoffWritten(threadId: string, botId: string): void {
+    const current = this.live(threadId, botId);
+    if (current?.compactRequested) current.planHandoffWritten = true;
+  }
+
   forThread(threadId: string): Record<string, RoomMemberContext> | undefined {
     const members = this.threads.get(threadId);
     if (!members) return undefined;
@@ -75,9 +86,9 @@ export class RoomContextTracker {
       [botId, { tokens, window, ...(compactRequested ? { compactRequested } : {}) }]));
   }
 
-  dispatch(threadId: string, botId: string, instanceId: string, settings: { autoCompact?: boolean; roomCompactAt?: number } | undefined):
+  dispatch(threadId: string, botId: string, instanceId: string, settings: { autoCompact?: boolean; roomCompactAt?: number } | undefined, waitForPlanHandoff = false):
     { reset: RoomReset | null; displaced: boolean } {
-    const reset = this.takeReset(threadId, botId, settings);
+    const reset = this.takeReset(threadId, botId, settings, waitForPlanHandoff);
     return { reset, displaced: this.dispatched(threadId, botId, instanceId) };
   }
 
@@ -99,7 +110,7 @@ export class RoomContextTracker {
     return dropped;
   }
 
-  takeReset(threadId: string, botId: string, settings: { autoCompact?: boolean; roomCompactAt?: number } | undefined): RoomReset | null {
+  takeReset(threadId: string, botId: string, settings: { autoCompact?: boolean; roomCompactAt?: number } | undefined, waitForPlanHandoff = false): RoomReset | null {
     const current = this.live(threadId, botId);
     const members = this.threads.get(threadId);
     if (!members || !current) return null;
@@ -107,6 +118,10 @@ export class RoomContextTracker {
     const limit = roomCompactTokens(current.window, settings);
     const reason = current.compactRequested ? "requested" : limit !== null && current.tokens >= limit ? "threshold" : null;
     if (!reason) return null;
+    if (reason === "requested" && waitForPlanHandoff && !current.planHandoffWritten && !current.planHandoffOffered) {
+      current.planHandoffOffered = true;
+      return null;
+    }
     members.delete(botId);
     if (!members.size) this.threads.delete(threadId);
     return { reason, percent };

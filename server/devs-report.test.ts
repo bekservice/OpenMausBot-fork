@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { buildDevsReport, contactAddress, DEVS_REPORT_LIMITS, environmentSecrets, redactReportText, withoutContact, type DevsReportInput } from "./devs-report.ts";
+import { contactAddress } from "../shared/contact-address.ts";
+import { buildDevsReport, DEVS_REPORT_LIMITS, environmentSecrets, redactReportText, withoutContact, type DevsReportInput } from "./devs-report.ts";
 
 const ANTHROPIC = `sk-ant-${"a".repeat(40)}`;
 const GITHUB = `ghp_${"b".repeat(36)}`;
@@ -19,6 +20,13 @@ function input(overrides: Partial<DevsReportInput> = {}): DevsReportInput {
 }
 
 describe("a @devs report's redaction", () => {
+  it("drops a quote's encoded copy, which it cannot read, from every field, and keeps the readable quote", () => {
+    const marker = `<!--omb-citation-v1:${Buffer.from(JSON.stringify({ comment: GITHUB })).toString("base64url")}-->`;
+    expect(redactReportText(`${marker}\n> Quoted message:\n> hi\n\nthe bot said ${marker} here`)).toBe("> Quoted message:\n> hi\n\nthe bot said  here");
+    const sent = JSON.stringify(buildDevsReport(input({ message: `${marker}\n@devs it broke`, summary: { by: "Scout", text: { wentWrong: `see ${marker}` } } })));
+    expect(sent).not.toContain("omb-citation");
+  });
+
   it("masks key shapes, bearer and basic authorization, cookies, URL credentials and parameters, and private keys", () => {
     const text = [
       `key ${ANTHROPIC} and ${GITHUB} and ${SLACK}`,

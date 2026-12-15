@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import { setLocale } from "./i18n";
-import { goalCoordinatorForComposer, groupComposerHint, openTaskWorking, roomRespondersForComposer } from "./group-routing";
+import { goalCoordinatorForComposer, groupComposerHint, openTaskWorking, roomRespondersForComposer, roomRouteForComposer, sameNameNotice, sideQuestionBotForComposer } from "./group-routing";
 import type { Group, GroupDefaultResponder } from "@/state/store";
 
 describe("openTaskWorking", () => {
@@ -50,6 +50,17 @@ describe("roomRespondersForComposer", () => {
     expect(roomRespondersForComposer("İ @Milind", members, mentionsOnly)).toEqual([members[1]]);
   });
 
+  it("routes a department tag to each member of that department", () => {
+    const maya = { id: "maya", name: "Maya", section: "Research" };
+    const theo = { id: "theo", name: "Theo", section: "Research" };
+    const nora = { id: "nora", name: "Nora", section: "Design" };
+    const room = [maya, theo, nora, ...members];
+    const led = { defaultResponder: { kind: "member", botId: members[0]!.id } } as const;
+    expect(roomRespondersForComposer("@Research status", room, led)).toEqual([maya, theo]);
+    expect(roomRespondersForComposer("@Nora and @research", room, led)).toEqual([nora, maya, theo]);
+    expect(roomRespondersForComposer("@Researchers status", room, led)).toEqual([members[0]]);
+  });
+
   it("supports everyone and mentions-only room policies", () => {
     expect(roomRespondersForComposer("hello", members, { defaultResponder: { kind: "everyone" } })).toEqual(members);
     expect(roomRespondersForComposer("hello", members, { defaultResponder: { kind: "mentions" } })).toEqual([]);
@@ -66,6 +77,38 @@ describe("roomRespondersForComposer", () => {
     expect(roomRespondersForComposer("@everyone𐐀 hello", members, mentionsOnly)).toEqual([]);
     expect(roomRespondersForComposer("user@everyone /@everyone", members, mentionsOnly)).toEqual([]);
     expect(roomRespondersForComposer("İ @everyone", members, mentionsOnly)).toEqual(members);
+  });
+
+  it("reads @all as @everyone, unless a member has that name", () => {
+    const mentionsOnly = { defaultResponder: { kind: "mentions" } } as const;
+    expect(roomRespondersForComposer("@all hello", members, mentionsOnly)).toEqual(members);
+    expect(roomRespondersForComposer("@allow hello", members, mentionsOnly)).toEqual([]);
+    const allHands = { id: "hands", name: "All Hands" };
+    expect(roomRespondersForComposer("@All Hands hello", [...members, allHands], mentionsOnly)).toEqual([allHands]);
+  });
+});
+
+describe("who answers when two room members share a name", () => {
+  const analyst = { id: "quill-analyst", name: "Quill" };
+  const chief = { id: "quill-chief", name: "Quill", chiefOfStaff: true };
+  const scout = { id: "scout", name: "Scout" };
+  const members = [analyst, chief, scout];
+  const led = { defaultResponder: { kind: "member", botId: "scout" } } as const;
+
+  it("names the bot picked from the @ list, as the room will", () => {
+    expect(roomRouteForComposer("@Quill check this", members, led, [chief.id])).toEqual({ responders: [chief], ambiguous: false });
+    expect(roomRespondersForComposer("@Quill check this", members, led, [analyst.id])).toEqual([analyst]);
+    expect(goalCoordinatorForComposer("@Quill finish this", members, led, [chief.id])?.id).toBe(chief.id);
+  });
+
+  it("names nobody for a typed name with no pick, since the room refuses that line", () => {
+    expect(roomRouteForComposer("@Quill check this", members, led)).toEqual({ responders: [], ambiguous: true });
+  });
+
+  it("keeps a unique name, the lead and @everyone as they were", () => {
+    expect(roomRouteForComposer("@Scout check this", members, led)).toEqual({ responders: [scout], ambiguous: false });
+    expect(roomRouteForComposer("check this", members, led, [chief.id])).toEqual({ responders: [scout], ambiguous: false });
+    expect(roomRouteForComposer("@everyone @Quill check this", members, led)).toEqual({ responders: members, ambiguous: false });
   });
 });
 
@@ -99,6 +142,59 @@ describe("goalCoordinatorForComposer", () => {
       { defaultResponder: { kind: "mentions" } },
     )?.id).toBe("chief");
   });
+});
+
+describe("sideQuestionBotForComposer", () => {
+  const members = [
+    { id: "first", name: "First" },
+    { id: "chief", name: "Chief", chiefOfStaff: true },
+    { id: "writer", name: "Writer" },
+    { id: "ghost", name: "Ghost", hidden: true },
+  ];
+  const led = { defaultResponder: { kind: "member", botId: "first" } } as const;
+
+  it("asks the bot the question names", () => {
+    expect(sideQuestionBotForComposer("@Writer what is staging?", members, led).bot?.id).toBe("writer");
+    expect(sideQuestionBotForComposer("@Writer what is staging?", members, led, [], "chief").bot?.id).toBe("writer");
+  });
+
+  it("keeps the bot already answering beside this thread when the question names no one", () => {
+    expect(sideQuestionBotForComposer("and the date?", members, led, [], "writer").bot?.id).toBe("writer");
+  });
+
+  it("otherwise asks the room's lead, as /goal does", () => {
+    expect(sideQuestionBotForComposer("what is staging?", members, led).bot?.id).toBe("first");
+    expect(sideQuestionBotForComposer("what is staging?", members, { defaultResponder: { kind: "auto", fallbackBotId: "writer" } }).bot?.id).toBe("writer");
+    expect(sideQuestionBotForComposer("what is staging?", members, { defaultResponder: { kind: "everyone" } }).bot?.id).toBe("chief");
+  });
+
+  it("asks the bot the question names, even beside @everyone", () => {
+    expect(sideQuestionBotForComposer("@everyone @Writer what is staging?", members, led).bot?.id).toBe("writer");
+    expect(sideQuestionBotForComposer("@Writer @everyone what is staging?", members, led).bot?.id).toBe("writer");
+    expect(sideQuestionBotForComposer("@everyone what is staging?", members, led, [], "chief").bot?.id).toBe("chief");
+    expect(sideQuestionBotForComposer("@everyone what is staging?", members, led).bot?.id).toBe("first");
+  });
+
+  it("holds a question that names a shared name until one bot is picked", () => {
+    const twins = [...members, { id: "writer-2", name: "Writer" }];
+    const held = sideQuestionBotForComposer("@Writer summarize", twins, led);
+    expect(held.sameName?.map((bot) => bot.id)).toEqual(["writer", "writer-2"]);
+    expect(held.bot?.id).toBe("first");
+    const picked = sideQuestionBotForComposer("@Writer summarize", twins, led, ["writer-2"]);
+    expect(picked).toEqual({ bot: twins[4], sameName: null });
+  });
+
+  it("never picks a hidden member", () => {
+    expect(sideQuestionBotForComposer("what is staging?", members, led, [], "ghost").bot?.id).toBe("first");
+    expect(sideQuestionBotForComposer("what?", [members[3]!], led).bot).toBeNull();
+  });
+});
+
+it("says which bots share a name before a /btw is sent", () => {
+  expect(sameNameNotice([{ name: "Writer", title: "Docs" }, { name: "Writer", chiefOfStaff: true }])).toBe(
+    'Two bots here are named "Writer": Writer, Docs and Writer, Chief of Staff. Pick the one you mean from the @ list.',
+  );
+  expect(sameNameNotice([{ name: "W" }, { name: "W" }, { name: "W" }])).toContain("3 bots here are named \"W\": W; W; W.");
 });
 
 describe("composer hint, in the reader's language", () => {

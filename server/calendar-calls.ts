@@ -5,6 +5,7 @@ import { z } from "zod";
 
 import { writeFileAtomic } from "./atomic.ts";
 import { DATA_DIR } from "./config.ts";
+import { startDueTimer, type DueTimer } from "./due-timer.ts";
 import { nextOccurrence } from "./routines.ts";
 
 export type CalendarCallSchedule =
@@ -177,7 +178,7 @@ export class CalendarCallManager {
   private readonly botExists: CalendarCallManagerOptions["botExists"];
   private readonly onDue: CalendarCallManagerOptions["onDue"];
   private calls: CalendarCall[] = [];
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: DueTimer | null = null;
   private ticking = false;
 
   constructor(options: CalendarCallManagerOptions) {
@@ -321,13 +322,16 @@ export class CalendarCallManager {
 
   start(): void {
     if (this.timer) return;
-    void this.tick();
-    this.timer = setInterval(() => void this.tick(), 10_000);
-    this.timer.unref?.();
+    this.timer = startDueTimer({
+      run: () => this.tick(),
+      next: () => this.calls.reduce<number | null>((at, call) => call.nextRunAt == null ? at : Math.min(at ?? Infinity, call.nextRunAt), null),
+      now: this.now,
+      onError: (error) => console.error("calendar calls: a scheduler pass failed", error),
+    });
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.timer?.stop();
     this.timer = null;
   }
 
@@ -338,10 +342,13 @@ export class CalendarCallManager {
       const now = this.now();
       for (const call of this.calls) {
         if (call.nextRunAt == null || call.nextRunAt > now) continue;
-        const scheduledFor = call.nextRunAt;
-        if (now - scheduledFor < call.durationMinutes * 60_000) {
+        const windowStart = now - call.durationMinutes * 60_000;
+        const scheduledFor = call.schedule.type === "daily" && call.nextRunAt <= windowStart
+          ? nextOccurrence(call.schedule, windowStart)
+          : call.nextRunAt;
+        if (scheduledFor !== null && scheduledFor <= now && scheduledFor > windowStart) {
           try {
-            await this.onDue?.(cloneCall(call), scheduledFor);
+            await this.onDue?.({ ...cloneCall(call), nextRunAt: scheduledFor }, scheduledFor);
           } catch (error) {
             console.error(`calendar call ${call.id}: scheduled room kickoff failed`, error);
             continue;
@@ -349,7 +356,7 @@ export class CalendarCallManager {
         }
         call.nextRunAt = call.schedule.type === "once"
           ? null
-          : nextOccurrence(call.schedule, Math.max(now, scheduledFor));
+          : nextOccurrence(call.schedule, now);
         this.save();
       }
     } finally {
@@ -377,6 +384,7 @@ export class CalendarCallManager {
       this.calls = before;
       throw error;
     }
+    this.timer?.poke();
   }
 
   private save(): void {

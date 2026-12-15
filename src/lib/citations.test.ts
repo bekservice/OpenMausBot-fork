@@ -9,8 +9,10 @@ import {
   serializeCitation,
   splitTranscriptCitations,
   withCitationComment,
+  withoutCitationMarkers,
+  withoutCutCitationMarker,
 } from "./citations";
-import { citationTabShortcut, findCitationSource, highlightCitationSource } from "./citations-dom";
+import { citationShortcutHint, citationTabShortcut, findCitationSource, highlightCitationSource, isCitationShortcut } from "./citations-dom";
 
 const source = { ownerType: "bot" as const, ownerId: "bot-1", threadId: "thread-1", messageId: "message-1" };
 
@@ -128,6 +130,75 @@ describe("selected-text citations", () => {
     expect(event.preventDefault).not.toHaveBeenCalled();
     expect(disabled.focus).not.toHaveBeenCalled();
     expect(shortcut.handle(event, null)).toBe(false);
+  });
+
+  it("drops every encoded marker, readable or not, and keeps the quote as written", () => {
+    const citation = citationAttachment(
+      { ownerType: "bot", ownerId: "bot-1", threadId: "thread-1", messageId: "message-1" },
+      createCitationTextSelector("The relay failed.", 0, 17)!,
+      "see this",
+    );
+    const forged = `<!--omb-citation-v1:${btoa(JSON.stringify({ comment: "secret" })).replace(/=+$/, "")}-->`;
+    expect(withoutCitationMarkers(`${serializeCitation(citation)}\n\n${forged}\nhello`))
+      .toBe(`${citationFallback(citation)}\n\nhello`);
+  });
+
+  it("drops a quote a clip cut short, inside its code or after it, and keeps a whole one", () => {
+    const citation = citationAttachment(
+      { ownerType: "bot", ownerId: "bot-1", threadId: "thread-1", messageId: "message-1" },
+      createCitationTextSelector("The relay failed.", 0, 17)!,
+    );
+    const block = serializeCitation(citation);
+    const markerEnd = block.indexOf("-->") + 3;
+    expect(withoutCutCitationMarker(`See this\n${block.slice(0, 30)}`)).toBe("See this\n");
+    expect(withoutCutCitationMarker(`See this\n${block.slice(0, markerEnd)}`)).toBe("See this\n");
+    expect(withoutCutCitationMarker(`See this\n${block.slice(0, markerEnd + 12)}`)).toBe("See this\n");
+    expect(withoutCutCitationMarker(`See this\n${block}`)).toBe(`See this\n${block}`);
+    expect(withoutCutCitationMarker("Plain <!-- note --> text")).toBe("Plain <!-- note --> text");
+  });
+
+  it("drops a cut quote that itself holds an HTML comment before the cut", () => {
+    const citation = citationAttachment(
+      { ownerType: "bot", ownerId: "bot-1", threadId: "thread-1", messageId: "message-1" },
+      createCitationTextSelector("Keep <!-- note --> this line and the rest.", 0, 42)!,
+    );
+    const block = serializeCitation(citation);
+    const cut = block.indexOf("this line");
+    expect(withoutCutCitationMarker(`See this\n${block.slice(0, cut)}`)).toBe("See this\n");
+    expect(withoutCutCitationMarker(`See this\n${block}`)).toBe(`See this\n${block}`);
+  });
+
+  it("drops a marker too long to decode", () => {
+    expect(withoutCitationMarkers(`<!--omb-citation-v1:${"A".repeat(100_001)}-->\nhello`)).toBe("hello");
+  });
+});
+
+describe("cite shortcut (Cmd+L / Ctrl+L)", () => {
+  const key = (init: Partial<KeyboardEvent>) => ({ key: "l", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false, defaultPrevented: false, ...init });
+
+  it("is Cmd+L on Mac and Ctrl+L elsewhere", () => {
+    expect(isCitationShortcut(key({ metaKey: true }), true)).toBe(true);
+    expect(isCitationShortcut(key({ metaKey: true, key: "L" }), true)).toBe(true);
+    expect(isCitationShortcut(key({ ctrlKey: true }), false)).toBe(true);
+    expect(isCitationShortcut(key({ ctrlKey: true }), true)).toBe(false);
+    expect(isCitationShortcut(key({ metaKey: true }), false)).toBe(false);
+  });
+
+  it("leaves other keys and chords alone", () => {
+    for (const event of [
+      key({}),
+      key({ ctrlKey: true, key: "k" }),
+      key({ ctrlKey: true, shiftKey: true }),
+      key({ ctrlKey: true, altKey: true }),
+      key({ ctrlKey: true, metaKey: true }),
+      key({ ctrlKey: true, isComposing: true }),
+      key({ ctrlKey: true, defaultPrevented: true }),
+    ]) expect(isCitationShortcut(event, false)).toBe(false);
+  });
+
+  it("shows the shortcut for the platform", () => {
+    expect(citationShortcutHint(true)).toBe("⌘L");
+    expect(citationShortcutHint(false)).toBe("Ctrl+L");
   });
 });
 

@@ -3,11 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { CLOUD_CONNECTED_APPS_FILE, startCloudConnectedApps, type CloudConnectedAppsOptions } from "./cloud-connected-apps.ts";
-import { connectionMode, connectorSetup, listToolkits, setManagedBrokerAccess } from "./composio.ts";
+import { cloudConnectedAppsBrokerUrl, CLOUD_CONNECTED_APPS_FILE, startCloudConnectedApps, startCloudHomeConnectedApps, stopCloudHomeConnectedApps, type CloudConnectedAppsOptions } from "./cloud-connected-apps.ts";
+import { brokerAccess, connectionMode, connectorSetup, listToolkits, setManagedBrokerAccess } from "./composio.ts";
+import { DEFAULT_MANAGED_COMPOSIO_BROKER_URL } from "../electron/managed-composio.mjs";
+import { PEOPLE_CONNECTIONS_DIR, PeopleConnections } from "./team-connections.ts";
 import { removeTempDir } from "./testing/cleanup.ts";
 
 const BROKER = "https://broker.example.test";
+/** The workers.dev address the service shipped with before mcp.mausbot.com, still answering for older desktops. */
+const EARLIER_ADDRESS = "https://openmausbot-composio.milindsoni201.workers.dev";
 const OLD = "a".repeat(64);
 const NEW = "b".repeat(64);
 const NEWER = "c".repeat(64);
@@ -49,6 +53,9 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  stopCloudHomeConnectedApps();
   setManagedBrokerAccess(null);
   await removeTempDir(dataDir);
 });
@@ -227,6 +234,27 @@ describe("a Cloud home's connected-apps installation", () => {
     expect(stored()).toMatchObject({ brokerUrl: BROKER, token: NEW });
   });
 
+  it("keeps the token it got from the service's earlier address: the same service, so its connected apps stay", async () => {
+    store(OLD, EARLIER_ADDRESS);
+    const broker = fakeBroker({ "GET /v1/me": [json(200, { installationId: "install-old" })] });
+    await start(broker.fetchImpl, { brokerUrl: DEFAULT_MANAGED_COMPOSIO_BROKER_URL }).settled();
+
+    expect(broker.registrations()).toBe(0);
+    expect(broker.calls).toEqual([{ method: "GET", path: "/v1/me", authorization: `Bearer ${OLD}` }]);
+    expect(applied).toEqual([{ url: DEFAULT_MANAGED_COMPOSIO_BROKER_URL, token: OLD }]);
+    expect(stored()).toMatchObject({ installationId: "install-old", token: OLD });
+  });
+
+  it("keeps it too while the Cloud is told the earlier address and the file names the current one", async () => {
+    store(OLD, DEFAULT_MANAGED_COMPOSIO_BROKER_URL);
+    const broker = fakeBroker({ "GET /v1/me": [json(200, { installationId: "install-old" })] });
+    await start(broker.fetchImpl, { brokerUrl: EARLIER_ADDRESS }).settled();
+
+    expect(broker.registrations()).toBe(0);
+    expect(applied).toEqual([{ url: EARLIER_ADDRESS, token: OLD }]);
+    expect(stored().token).toBe(OLD);
+  });
+
   it("a Composio project key the owner saved still wins over the included service", async () => {
     store(OLD);
     await start(fakeBroker({ "GET /v1/me": [json(200, {})] }).fetchImpl).settled();
@@ -318,5 +346,127 @@ describe("a paid Cloud's grant", () => {
     expect(grantCalls(broker.calls)).toHaveLength(3);
     expect(lines.at(-1)).toBe("connected apps: the service did not take this Cloud's grant (HTTP 404)");
     expect(applied).toEqual([{ url: BROKER, token: OLD }]);
+  });
+});
+
+describe("a Cloud kept off the managed service", () => {
+  const GRANT = "signed-grant";
+
+  it("with the owner's own key, sends nothing at start, not even its token check or its plan, until the key is cleared", async () => {
+    store(OLD);
+    let ownKey = true;
+    const broker = fakeBroker({ "GET /v1/me": [json(200, {})], "PUT /v1/installation/cloud": [json(200, {})] });
+    await start(broker.fetchImpl, { ownKey: () => ownKey, cloudGrant: GRANT }).settled();
+    expect(broker.calls).toEqual([]);
+    expect(applied).toEqual([{ url: BROKER, token: OLD }]);
+    expect(existsSync(file())).toBe(true);
+
+    timers.shift()!.run();
+    expect(broker.calls).toEqual([]);
+
+    ownKey = false;
+    const apps = start(broker.fetchImpl, { ownKey: () => ownKey, cloudGrant: GRANT });
+    await apps.settled();
+    expect(broker.calls.map((call) => `${call.method} ${call.path}`)).toEqual(["GET /v1/me", "PUT /v1/installation/cloud"]);
+  });
+
+  it("a Cloud that started on its own key registers once the key is cleared, without a restart", async () => {
+    let ownKey = true;
+    const broker = fakeBroker({ "POST /v1/installations": [registered(NEW)] });
+    const apps = start(broker.fetchImpl, { ownKey: () => ownKey });
+    await apps.settled();
+    expect(broker.registrations()).toBe(0);
+    ownKey = false;
+    timers.shift()!.run();
+    await apps.settled();
+    expect(broker.registrations()).toBe(1);
+    expect(applied.at(-1)).toEqual({ url: BROKER, token: NEW });
+  });
+
+  it("with no key and no switch, registers as before", async () => {
+    const broker = fakeBroker({ "POST /v1/installations": [registered(NEW)] });
+    await start(broker.fetchImpl, { ownKey: () => false }).settled();
+    expect(broker.registrations()).toBe(1);
+  });
+
+  it("OMB_COMPOSIO_BROKER=off: a Cloud home registers nothing and shows the needs-a-key state, even with a token on the volume", async () => {
+    store(OLD);
+    const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchSpy);
+    vi.stubEnv("OMB_COMPOSIO_BROKER_URL", BROKER);
+    vi.stubEnv("OMB_COMPOSIO_BROKER", "off");
+    const apply = vi.fn();
+    startCloudHomeConnectedApps({ cloudHome: true, dataDir, apply, cloudGrant: GRANT });
+    expect(apply).not.toHaveBeenCalled();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(existsSync(file())).toBe(true);
+
+    expect(cloudConnectedAppsBrokerUrl()).toBe("");
+    setManagedBrokerAccess({ url: BROKER, token: OLD });
+    expect(brokerAccess()).toBeNull();
+    expect(connectionMode({})).toBe("unavailable");
+    expect(connectorSetup({}, true)).toBe("needs-setup");
+    expect(connectionMode({ composio: { apiKey: "ak_owner_project" } })).toBe("self-hosted");
+    expect(connectorSetup({ composio: { apiKey: "ak_owner_project" } }, true)).toBe("ready");
+  });
+
+  it("the switch also wins over a token named in the server's environment", async () => {
+    vi.stubEnv("OMB_COMPOSIO_BROKER_URL", BROKER);
+    vi.stubEnv("OMB_COMPOSIO_BROKER_TOKEN", OLD);
+    vi.resetModules();
+    const fresh = await import("./composio-broker-access.ts");
+    expect(fresh.brokerAccess()).toEqual({ url: BROKER, token: OLD });
+    vi.stubEnv("OMB_COMPOSIO_BROKER", "off");
+    expect(fresh.brokerAccess()).toBeNull();
+  });
+
+  it("OMB_COMPOSIO_BROKER=off: a Team Cloud member's own apps report unavailable, and the member's installation is kept", async () => {
+    const person = `p_${"a".repeat(22)}`;
+    const fetchImpl = vi.fn(async () => json(201, { installationId: "install-p", token: NEW }));
+    const people = new PeopleConnections({ dataDir, brokerUrl: () => BROKER, clients: () => undefined, isOwnerLive: () => true, fetchImpl: fetchImpl as unknown as typeof fetch });
+    await expect(people.ensureAppsAccess(person, "m@example.test")).resolves.toEqual({ url: BROKER, token: NEW });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+
+    vi.stubEnv("OMB_COMPOSIO_BROKER", "off");
+    expect(people.appsAccess(person)).toBeNull();
+    expect(people.appsPeople()).toEqual([]);
+    await expect(people.ensureAppsAccess(`p_${"b".repeat(22)}`, "n@example.test")).resolves.toBeNull();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+
+    vi.unstubAllEnvs();
+    expect(people.appsAccess(person)).toEqual({ url: BROKER, token: NEW });
+  });
+
+  it("a Team Cloud keeps its members' installations from the service's earlier address, and a newcomer leaves them in place", async () => {
+    const first = `p_${"a".repeat(22)}`, second = `p_${"b".repeat(22)}`, newcomer = `p_${"c".repeat(22)}`;
+    mkdirSync(join(dataDir, PEOPLE_CONNECTIONS_DIR), { recursive: true });
+    writeFileSync(join(dataDir, PEOPLE_CONNECTIONS_DIR, "apps.json"), JSON.stringify({ v: 1, brokerUrl: EARLIER_ADDRESS, people: {
+      [first]: { email: "a@example.test", installationId: "install-a", token: OLD },
+      [second]: { email: "b@example.test", installationId: "install-b", token: NEW },
+    } }));
+    const fetchImpl = vi.fn(async () => json(201, { installationId: "install-c", token: NEWER }));
+    const people = new PeopleConnections({ dataDir, brokerUrl: () => DEFAULT_MANAGED_COMPOSIO_BROKER_URL, clients: () => undefined, isOwnerLive: () => true, fetchImpl: fetchImpl as unknown as typeof fetch });
+
+    expect(people.appsAccess(first)).toEqual({ url: DEFAULT_MANAGED_COMPOSIO_BROKER_URL, token: OLD });
+    await expect(people.ensureAppsAccess(second, "b@example.test")).resolves.toEqual({ url: DEFAULT_MANAGED_COMPOSIO_BROKER_URL, token: NEW });
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    await expect(people.ensureAppsAccess(newcomer, "c@example.test")).resolves.toEqual({ url: DEFAULT_MANAGED_COMPOSIO_BROKER_URL, token: NEWER });
+    expect(people.appsPeople().map(({ person, access }) => [person, access])).toEqual([
+      [first, { url: DEFAULT_MANAGED_COMPOSIO_BROKER_URL, token: OLD }],
+      [second, { url: DEFAULT_MANAGED_COMPOSIO_BROKER_URL, token: NEW }],
+      [newcomer, { url: DEFAULT_MANAGED_COMPOSIO_BROKER_URL, token: NEWER }],
+    ]);
+  });
+
+  it("a Team Cloud on another service still starts its members afresh there", () => {
+    const person = `p_${"a".repeat(22)}`;
+    mkdirSync(join(dataDir, PEOPLE_CONNECTIONS_DIR), { recursive: true });
+    writeFileSync(join(dataDir, PEOPLE_CONNECTIONS_DIR, "apps.json"), JSON.stringify({ v: 1, brokerUrl: "https://other-broker.example.test", people: {
+      [person]: { email: "a@example.test", installationId: "install-a", token: OLD },
+    } }));
+    const people = new PeopleConnections({ dataDir, brokerUrl: () => BROKER, clients: () => undefined, isOwnerLive: () => true });
+    expect(people.appsAccess(person)).toBeNull();
   });
 });

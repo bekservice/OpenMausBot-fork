@@ -8,7 +8,7 @@ import { createLentCopies, type LentCopies } from "../lent-copies.ts";
 import { createLentClones, type LentClones } from "../lent-clone.ts";
 import { answerAsleep, cloudPowerNow, type CloudPower } from "../cloud-power.ts";
 import type { RequestAuth } from "../request-auth.ts";
-import { PASS, type RouteContext, type RouteHandler } from "./table.ts";
+import { PASS, type RouteContext, type RouteHandler } from "./pass.ts";
 
 const FOLDER = String.raw`([\w-]{1,200})`;
 const UPLOAD = String.raw`([0-9a-f-]{36})`;
@@ -90,7 +90,7 @@ export function createCloudSyncRoutes(options: {
         return;
       }
       if (method === "DELETE" && (m = match(`/api/sync/folders/${FOLDER}`))) {
-        s.unregister(m[1]!, url.searchParams.get("keepCloudCopy") !== "0");
+        await s.unregister(m[1]!, url.searchParams.get("keepCloudCopy") !== "0");
         res.writeHead(204).end();
         return;
       }

@@ -51,7 +51,7 @@ describe("the Set me up offer", () => {
 
   it("lets a first line that is a command, or a routine's, run as typed", () => {
     const command = setup();
-    expect(command.take(command.say("/learn the inbox"))).toBe(false);
+    expect(command.take(command.say("/setup watch the inbox"))).toBe(false);
     const routine = setup();
     expect(routine.take(routine.say("Run the daily check"), { person: false })).toBe(false);
     expect(routine.take(routine.say("hello"))).toBe(false);
@@ -72,7 +72,7 @@ describe("the Set me up offer", () => {
     peer.take(peer.say("A teammate asked you to review this", peer.threadId, { peerAsk: { botId: "b2", name: "Kit" } }));
     expect(openSetupOffer(peer.store, peer.bot.id, peer.threadId)).toBeNull();
     expect(askForSetup(peer.store, peer.bot.id, peer.threadId, "en")).toEqual({
-      ok: false, status: 409, error: "This chat has already started. Type /setup and what you'd like this bot to do.",
+      ok: false, status: 409, error: "This chat has already started. Type /setup and what you'd like this bot to do.", errorKey: "serverError.setup.started",
     });
   });
 });
@@ -109,7 +109,7 @@ describe("pressing Set me up", () => {
     const s = setup();
     s.store.patchBot(s.bot.id, { soul: "Only water the garden." });
     expect(askForSetup(s.store, s.bot.id, s.threadId, "en")).toEqual({
-      ok: false, status: 409, error: "This bot already has instructions. To change its job, type /setup and what you'd like it to do.",
+      ok: false, status: 409, error: "This bot already has instructions. To change its job, type /setup and what you'd like it to do.", errorKey: "serverError.setup.hasInstructions",
     });
     const fresh = setup();
     fresh.take(fresh.say("hello"));
@@ -188,7 +188,7 @@ describe("the line after the press", () => {
   it("refuses someone else's press while another person's request waits; an owner or admin may clear it", () => {
     const s = setup();
     askForSetup(s.store, s.bot.id, s.threadId, "en", "member-a");
-    const refused = { ok: false, status: 409, error: "Someone else is setting this bot up." };
+    const refused = { ok: false, status: 409, error: "Someone else is setting this bot up.", errorKey: "serverError.setup.someoneElse" };
     expect(askForSetup(s.store, s.bot.id, s.threadId, "en", "member-b")).toEqual(refused);
     expect(askForSetup(s.store, s.bot.id, s.threadId, "en")).toEqual(refused);
     expect(askForSetup(s.store, s.bot.id, s.threadId, "en", "member-a")).toEqual({ ok: true, already: true });
@@ -226,7 +226,7 @@ describe("the line after the press", () => {
   it("clears and runs as typed for a slash command, or on a model that cannot set itself up", () => {
     const s = setup();
     askForSetup(s.store, s.bot.id, s.threadId, "en");
-    expect(s.take(s.say("/learn how I like reports"))).toBe(false);
+    expect(s.take(s.say("/setup write reports my way"))).toBe(false);
     expect(s.waiting()).toBeUndefined();
     const t = setup();
     askForSetup(t.store, t.bot.id, t.threadId, "en");
@@ -269,7 +269,7 @@ describe("the line after the press", () => {
     askForSetup(s.store, s.bot.id, s.threadId, "en");
     const line = s.say("sort my inbox");
     s.take(line);
-    const edited = s.store.branchMessage(s.threadId, line.id, "/learn how I like reports")!;
+    const edited = s.store.branchMessage(s.threadId, line.id, "/setup write reports my way")!;
     expect(s.take(edited, { person: false, editedFrom: line.id })).toBe(false);
     expect(s.store.messagesFor(s.threadId).find((message) => message.id === edited.id)?.setupRequest).toBeUndefined();
   });

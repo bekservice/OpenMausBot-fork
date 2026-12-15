@@ -1,5 +1,7 @@
 // Purity is the contract: no IO, no store reads, no adapter calls. Callers gather state, call admit(), and apply the decision.
 
+import type { FollowUp } from "../shared/follow-up.ts";
+
 export type AdmissionSurface =
   | "direct-busy" // 1:1 send to a thread whose turn is live: steer-first
   | "direct" // 1:1 send on a settled thread: start now or park
@@ -52,9 +54,13 @@ export interface AdmissionMessage {
   /** Steering into a turn waiting on a person's surface choice would race the choice. */
   pendingComputerSelection?: boolean;
   engineCanSteer?: boolean;
+  /** What the person chose for a message sent while the turn runs; absent means steer where the turn can take it. */
+  followUp?: FollowUp;
   /** Room queues drain one item per turn, so only the head may jump into the live speaker's turn. */
   isQueueHead?: boolean;
   speakerPresent?: boolean;
+  /** A room line meant for another bot never folds into the speaker's turn. */
+  speakerAddressed?: boolean;
 }
 
 export interface AdmissionState {
@@ -69,16 +75,26 @@ export interface AdmissionState {
   threadWorking?: boolean;
 }
 
-export type AdmissionSteerBlock = "images";
+export type AdmissionSteerBlock = "images" | "addressee" | "speaker" | "engine";
 
 export type AdmissionDecision =
   | { action: "steer" }
-  | { action: "queue"; reason?: AdmissionQueueReason; blockedBy?: AdmissionSteerBlock }
+  | { action: "queue"; reason?: AdmissionQueueReason; blockedBy?: AdmissionSteerBlock; chose?: Exclude<FollowUp, "steer"> }
   | { action: "start" }
   | { action: "refuse"; code: AdmissionRefusalCode };
 
 function imagesBlockSteer(message: AdmissionMessage): boolean {
   return message.carriesImages === true && message.engineCanSteerImages !== true;
+}
+
+export function engineAcceptsImageSteer(instance: {
+  adapter: {
+    steer?: unknown;
+    capabilities: { queueing?: boolean; steerImages?: boolean; nativeImageInput?: boolean; steerImagePaths?: boolean };
+  };
+} | null | undefined): boolean {
+  const capabilities = instance?.adapter.capabilities;
+  return Boolean(capabilities?.queueing && instance?.adapter.steer && ((capabilities.steerImages && capabilities.nativeImageInput) || capabilities.steerImagePaths));
 }
 
 /** Whether a live room turn holds this work back. A person's own send (sent now, or queued earlier) waits only for a
@@ -94,6 +110,10 @@ export function admit(
 ): AdmissionDecision {
   switch (surface) {
     case "direct-busy": {
+      // Restart waits for the Stop it asks for. A chosen queue counts only where the turn could take steering: one that
+      // cannot queues anyway, as it always has (person-first may still stop it for the person's message).
+      if (message.followUp === "restart") return { action: "queue", chose: "restart" };
+      if (message.engineCanSteer === true && message.followUp === "queue") return { action: "queue", chose: "queue" };
       if (message.engineCanSteer !== true || message.pendingComputerSelection) return { action: "queue" };
       if (imagesBlockSteer(message)) return { action: "queue", blockedBy: "images" };
       return { action: "steer" };
@@ -110,9 +130,9 @@ export function admit(
     case "room":
       return (state.threadWorking ?? state.roomWorking) ? { action: "queue" } : { action: "start" };
     case "room-steer": {
-      if (!message.speakerPresent || message.engineCanSteer !== true) {
-        return { action: "queue" };
-      }
+      if (!message.speakerPresent) return { action: "queue", blockedBy: "speaker" };
+      if (message.engineCanSteer !== true) return { action: "queue", blockedBy: "engine" };
+      if (message.speakerAddressed === false) return { action: "queue", blockedBy: "addressee" };
       if (imagesBlockSteer(message)) return { action: "queue", blockedBy: "images" };
       if (!message.isQueueHead) {
         return { action: "refuse", code: "queue-head-only" };

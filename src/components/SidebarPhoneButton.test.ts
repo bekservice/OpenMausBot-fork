@@ -54,6 +54,12 @@ describe("sidebar phone status", () => {
     });
   });
 
+  it("reads an answer without a device list as unavailable instead of breaking the page", () => {
+    expect(deriveSidebarPhoneStatus({ enabled: true } as never, now)).toEqual({
+      kind: "unavailable", label: "Device status unavailable", pairedCount: 0, connectedCount: 0,
+    });
+  });
+
   it("turns green only for a paired device with a live authenticated stream", () => {
     const recent = device(now - SIDEBAR_PHONE_RECENT_MS);
     expect(deriveSidebarPhoneStatus({
@@ -63,7 +69,7 @@ describe("sidebar phone status", () => {
     }, now)).toMatchObject({ kind: "connected", label: "Device connected", connectedCount: 1 });
     expect(
       deriveSidebarPhoneStatus({ enabled: true, devices: [recent], connectedDeviceIds: [] }, now),
-    ).toMatchObject({ kind: "disconnected", label: "Device paired — not connected" });
+    ).toMatchObject({ kind: "disconnected", label: "Device paired, not connected" });
     expect(deriveSidebarPhoneStatus({
       enabled: false,
       devices: [recent],
@@ -105,14 +111,14 @@ describe("sidebar phone status", () => {
     expect(phoneSettingsAction()).toEqual({
       type: "toggleAppSettings",
       open: true,
-      section: "companion",
+      section: "phone",
       phonePairing: true,
     });
   });
 });
 
 describe("SidebarPhoneStatusButton", () => {
-  const render = (density: "comfortable" | "compact" | "icons", status: SidebarPhoneStatus) =>
+  const render = (density: "comfortable" | "icons", status: SidebarPhoneStatus) =>
     renderToStaticMarkup(createElement(SidebarPhoneStatusButton, {
       density,
       status,
@@ -145,7 +151,7 @@ describe("SidebarPhoneStatusButton", () => {
     });
     const stale = render("icons", {
       kind: "stale",
-      label: "Device paired — not recently active",
+      label: "Device paired, not active recently",
       pairedCount: 1,
       connectedCount: 0,
     });
@@ -155,18 +161,5 @@ describe("SidebarPhoneStatusButton", () => {
     expect(unpaired).toContain("data-phone-plus");
     expect(stale).not.toContain("data-phone-plus");
     expect(stale).not.toContain("text-success");
-  });
-
-  it("uses the same fixed-size control in the compact text sidebar", () => {
-    const markup = render("compact", {
-      kind: "stale",
-      label: "Device paired — not recently active",
-      pairedCount: 1,
-      connectedCount: 0,
-    });
-
-    expect(markup).toContain('data-sidebar-density="compact"');
-    expect(markup).toContain("size-[46px]");
-    expect(markup).toContain("shrink-0");
   });
 });

@@ -4,24 +4,31 @@
 // interrupted or two computers moved together.
 
 /**
- * @typedef {{ call(method: string, route: string, body?: unknown): Promise<{ ok: boolean, status: number, body: any }>,
+ * @typedef {{ call(method: string, route: string, body?: unknown, options?: { timeoutMs?: number }): Promise<{ ok: boolean, status: number, body: any }>,
  *   upload(route: string, bytes: Uint8Array, type: string): Promise<{ ok: boolean, status: number, body: any }>,
  *   fetch(route: string, init?: RequestInit): Promise<Response>, close(): Promise<void> }} OwnerSession
  * @typedef {{ origin: string }} Target
  */
 
 /**
- * @param {{ open(target: Target): Promise<OwnerSession> }} deps `open`: a new owner session at `target.origin`.
+ * @param {{ open(target: Target): Promise<OwnerSession>, pauseMs?: number, now?(): number }} deps `open`: a new owner
+ * session at `target.origin`. `pauseMs`: after a session could not be opened (first, or to replace one My Cloud no longer
+ * knows), none is asked for again for this long, so a move that keeps trying does not spend code after code.
  */
-export function createMoveSession({ open }) {
+export function createMoveSession({ open, pauseMs = 0, now = Date.now }) {
   /** @type {null | { origin: string, session: Promise<OwnerSession>, renewed: boolean }} */
-  let held = null;
+  let held = null, failedAt = -Infinity;
 
   function current(target, renewed = false) {
     if (held && held.origin !== target.origin) void end();
+    if (!held && now() - failedAt < pauseMs) {
+      const paused = Promise.reject(Object.assign(new Error("My Cloud could not be signed in to just now. The move tries again shortly."), { code: "unreachable" }));
+      paused.catch(() => {});
+      return { origin: target.origin, renewed, session: paused };
+    }
     if (!held) {
       const entry = { origin: target.origin, renewed, session: open(target) };
-      entry.session.catch(() => { if (held === entry) held = null; });
+      entry.session.catch(() => { failedAt = now(); if (held === entry) held = null; });
       held = entry;
     }
     return held;
@@ -54,7 +61,7 @@ export function createMoveSession({ open }) {
     async open(target) {
       await current(target).session;
       return {
-        call: (method, route, body) => using(target, (session) => session.call(method, route, body)),
+        call: (method, route, body, options) => using(target, (session) => session.call(method, route, body, options)),
         upload: (route, bytes, type) => using(target, (session) => session.upload(route, bytes, type)),
         fetch: (route, init) => using(target, async (session) => {
           const response = await session.fetch(route, init);

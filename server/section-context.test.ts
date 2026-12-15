@@ -6,10 +6,13 @@ import {
   readSections,
   ensureSections,
   changeEmptySection,
+  reorderSectionNames,
   sectionContextKey,
   sectionContextLabel,
   sectionContextSystemPrompt,
   writeSectionContext,
+  readDepartmentMeta,
+  writeDepartmentColor,
   SECTION_CONTEXT_MAX_BYTES,
   SECTION_CONTEXTS_FILE,
 } from "./section-context.ts";
@@ -82,5 +85,45 @@ describe("section context", () => {
     changeEmptySection("__proto__", null);
     expect(readSections()).toEqual(["Other"]);
     expect(readSectionContext("Other")?.text).toBe("Keep this");
+  });
+
+  it("keeps a department's colour through a rename, drops it on delete, and loads files without one", () => {
+    ensureSections(["Sales", "Ops"]);
+    expect(readDepartmentMeta().colors).toBeUndefined();
+    expect(() => writeDepartmentColor("Nowhere", "blue")).toThrow("No such department");
+    writeDepartmentColor("Sales", "blue");
+    writeDepartmentColor("Ops", "coral");
+    changeEmptySection("Sales", "Revenue");
+    expect(readDepartmentMeta().colors).toEqual({ Revenue: "blue", Ops: "coral" });
+    expect(readDepartmentMeta(["Ops"]).colors).toEqual({ Ops: "coral" });
+    changeEmptySection("Revenue", null);
+    ensureSections(["Revenue"]);
+    expect(readDepartmentMeta().colors).toEqual({ Ops: "coral" });
+    // A colour this build does not know, or one for no department, is dropped without refusing the file.
+    const saved = JSON.parse(readFileSync(SECTION_CONTEXTS_FILE, "utf8"));
+    writeFileSync(SECTION_CONTEXTS_FILE, JSON.stringify({ ...saved, colors: { Ops: "mauve", Revenue: "teal", Gone: "red" } }));
+    expect(readDepartmentMeta().colors).toEqual({ Revenue: "teal" });
+    writeDepartmentColor("Revenue", null);
+    expect(readDepartmentMeta().colors).toBeUndefined();
+    expect(readSections()).toEqual(["Ops", "Revenue"]);
+  });
+
+  it("saves a new department order: the named ones swap the places they hold, the rest stay put", () => {
+    ensureSections(["Sales", "Ops", "Design", "Legal"]);
+    expect(reorderSectionNames(["Legal", "Ops"])).toBe(true);
+    expect(readSections()).toEqual(["Sales", "Legal", "Design", "Ops"]);
+    for (const refused of [[], ["Sales", "Sales"], ["Sales", "Nowhere"]]) expect(reorderSectionNames(refused), refused.join()).toBeNull();
+    // An order that is already shown changes nothing.
+    expect(reorderSectionNames(["Sales", "Legal"])).toBe(false);
+    expect(readSections()).toEqual(["Sales", "Legal", "Design", "Ops"]);
+  });
+
+  it("takes a device's first offer of its own department order only while nobody has set one", () => {
+    ensureSections(["Sales", "Ops"]);
+    expect(reorderSectionNames(["Ops", "Sales"], true)).toBe(true);
+    expect(reorderSectionNames(["Sales", "Ops"], true)).toBe(false);
+    expect(readSections()).toEqual(["Ops", "Sales"]);
+    expect(reorderSectionNames(["Sales", "Ops"])).toBe(true);
+    expect(readSections()).toEqual(["Sales", "Ops"]);
   });
 });

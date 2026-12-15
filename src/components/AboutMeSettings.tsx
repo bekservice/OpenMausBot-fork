@@ -1,28 +1,29 @@
+import { FIELD_EDGE } from "./SettingsPrimitives";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { CircleHelp } from "lucide-react";
-import { api, useStore, type ConfigStatus } from "@/state/store";
+import { api, type ConfigStatus } from "@/state/store";
 import { t } from "@/lib/i18n";
 import { saveTeamProfile } from "@/lib/own-profile";
 import { createAboutMeDraft } from "./about-me-draft";
+import { sameFields, useStoreDispatch, useStoreSelector } from "@/state/store-select";
 
-const drafts = new WeakMap<object, { controller: ReturnType<typeof createAboutMeDraft>; team: { current: boolean } }>();
+const drafts = new WeakMap<object, { controller: ReturnType<typeof createAboutMeDraft>; own: { current: boolean } }>();
 
 export function AboutMeSettings() {
-  const { state, dispatch } = useStore();
+  const state = useStoreSelector((s) => ({ config: s.config }), sameFields), dispatch = useStoreDispatch();
   const confirmed = state.config?.profile?.aboutMe ?? "";
-  const team = Boolean(state.config?.team);
+  const own = Boolean(state.config?.team) || state.config?.ownProfile === true;
   let draft = drafts.get(dispatch);
   if (!draft) {
-    const savesToTeam = { current: team };
-    draft = { team: savesToTeam, controller: createAboutMeDraft(confirmed, async (sent) => {
-      const profile = savesToTeam.current
+    const savesOwn = { current: own };
+    draft = { own: savesOwn, controller: createAboutMeDraft(confirmed, async (sent) => {
+      const profile = savesOwn.current
         ? await saveTeamProfile({ aboutMe: sent })
         : (await api<ConfigStatus>("/api/config", { method: "PUT", body: JSON.stringify({ profile: { aboutMe: sent } }), timeoutMs: 10_000 })).profile;
       dispatch({ type: "profileSaved", profile: { aboutMe: profile?.aboutMe ?? sent } });
     }) };
     drafts.set(dispatch, draft);
   }
-  draft.team.current = team;
+  draft.own.current = own;
   const controller = draft.controller;
   const { value, status } = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
   const { flush } = controller;
@@ -30,26 +31,16 @@ export function AboutMeSettings() {
   useEffect(() => () => { void flush(); }, [flush]);
 
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center gap-2">
-        <label htmlFor="profile-about-me" className="text-[14px] text-ink">{t("settings.profile.aboutMe")}</label>
-        <details className="group relative">
-          <summary title={t("settings.profile.aboutMeHelp")} aria-label={t("settings.profile.aboutMeHelp")}
-            className="flex size-6 cursor-pointer list-none items-center justify-center rounded-md text-ink-secondary hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 [&::-webkit-details-marker]:hidden">
-            <CircleHelp size={14} aria-hidden="true" />
-          </summary>
-          <p className="absolute left-0 z-30 mt-1 w-56 rounded-xl border border-hairline bg-panel p-3 text-[12px] text-ink-secondary shadow-xl">
-            {t("settings.profile.aboutMeHelp")}
-          </p>
-        </details>
-      </div>
-      <textarea id="profile-about-me" value={value} rows={5} maxLength={team ? 4_000 : 24_000}
+    <div className="flex flex-col gap-1.5">
+      <label htmlFor="profile-about-me" title={t("settings.profile.aboutMeHelp")} className="text-[13px] font-medium leading-[18px] text-ink">{t("settings.profile.aboutMe")}</label>
+      <textarea id="profile-about-me" value={value} rows={5} maxLength={own ? 4_000 : 24_000}
         onChange={(event) => controller.edit(event.target.value)}
         onBlur={() => void flush()}
-        className="min-h-[120px] w-full resize-y rounded-lg border border-hairline/40 bg-inset px-3 py-2 text-[14px] text-ink focus:outline-none"
+        placeholder={t("settings.profile.aboutMeHelp")}
+        className={`min-h-[96px] w-full resize-none rounded-lg ${FIELD_EDGE} bg-app px-2 py-1.5 text-[13px] leading-5 text-ink placeholder:text-ink-tertiary focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-focus`}
       />
       <LearnedFacts onChanged={(aboutMe) => { controller.confirm(aboutMe); dispatch({ type: "profileSaved", profile: { aboutMe } }); }} />
-      <div className="min-h-4 text-[12px]" role="status">
+      <div className="text-[12px] leading-4 empty:hidden" role="status">
         {status === "saving" && <span className="text-ink-secondary">{t("settings.profile.saving")}</span>}
         {status === "saved" && <span className="text-success">{t("settings.profile.saved")}</span>}
         {status === "error" && <span className="text-danger">{t("settings.profile.saveError")} {" "}

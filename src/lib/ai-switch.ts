@@ -6,8 +6,12 @@
 // person, no other turn has run since, and a resend would carry all of it; otherwise Retry stays theirs to press.
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
+import { saveOrChatAlone } from "@/lib/chat-alone";
+import { askResetBridge } from "@/lib/desktop";
+import { t } from "@/lib/i18n";
 import { api } from "@/state/api";
-import type { Action, Bot, Message } from "@/state/store";
+import { currentTaskBot, type Action, type Bot, type Message } from "@/state/store";
+import { approvalModeFor } from "../../shared/approval-mode";
 import { turnStartCount } from "./stop-turn";
 
 /** How long the chat must stay idle before the switch lands: a queued message starts its turn right after the stop. */
@@ -96,6 +100,12 @@ function beginSwitch(held: Held, action: SetModel, showError: (message: string) 
     });
 }
 
+/** The conversation a "Switch AI" asked the bot panel's picker to switch, while that intent waits for a pick. */
+export function useAiSwitchPanelThread(botId: string): string | undefined {
+  const current = useSyncExternalStore(subscribe, () => intent, () => intent);
+  return current?.botId === botId && current.place === "panel" ? current.threadId : undefined;
+}
+
 /** For a model picker: the bot and dispatch it should use. Holding the intent, it opens once, opens while the turn
  * runs, and hands a pick of another AI to the switch instead of the store. */
 export function useAiSwitch(input: {
@@ -122,7 +132,9 @@ export function useAiSwitch(input: {
       dispatch: (action: Action) => {
         const ours = action.type === "setModel" && action.botId === mine.botId && (action.threadId ?? bot.threadId) === mine.threadId;
         const switching = ours && !sameAi(action.selection, bot.modelSelection);
-        if (switching && busy) beginSwitch(mine, action, (message) => dispatch({ type: "error", message }));
+        // Leaving Custom needs the desktop bridge (a paired desktop has none): the host would refuse it after the Stop.
+        if (switching && busy && leavesCustomWithoutBridge(action, bot)) dispatch({ type: "error", message: t("model.customSwitchOnHost") });
+        else if (switching && busy) beginSwitch(mine, action, (message) => dispatch({ type: "error", message }));
         // The same AI mid-turn (a thinking level, say): the server refuses any change until the turn ends.
         else if (ours && busy) return;
         else dispatch(action);
@@ -169,12 +181,27 @@ function resendable(waiting: Pending, bot: Bot | undefined): Message | undefined
   return carried ? last : undefined;
 }
 
-/** Saves the new AI on the conversation the way the store does, so the keeper hears whether the server took it. */
-async function saveSwitch(action: SetModel): Promise<unknown> {
+/** A switch that resets Custom approval to Ask, from a client without the trusted desktop bridge: the server refuses it. */
+export function leavesCustomWithoutBridge(action: SetModel, bot: Bot): boolean {
+  if (!action.resetApprovalToAsk || askResetBridge()) return false;
+  const targets = action.updateBotDefault ? [currentTaskBot(bot, action.threadId), bot] : [currentTaskBot(bot, action.threadId)];
+  return targets.some((target) => approvalModeFor(target) === "custom");
+}
+
+/** Saves the new AI on the conversation the way the store does, so the keeper hears whether the server took it; a pick
+ * for the bot's model too that is refused that is saved on the conversation alone (chat-alone.ts), and `kept` says so. */
+async function saveSwitch(action: SetModel): Promise<{ saved: unknown; kept?: Action }> {
+  let kept: Action | undefined;
+  const saved = await saveOrChatAlone(action, saveOnce, (notice) => { kept = notice; });
+  return { saved, kept };
+}
+
+async function saveOnce(action: Omit<SetModel, "orChatAlone">): Promise<unknown> {
   const threadId = action.threadId!;
   const { selection: modelSelection, updateBotDefault, resetApprovalToAsk } = action;
-  if (resetApprovalToAsk && window.ogb?.approvals) {
-    return window.ogb.approvals.setMode(action.botId, "ask", { threadId, modelSelection, updateBotDefault: Boolean(updateBotDefault) });
+  const askBridge = resetApprovalToAsk ? askResetBridge() : undefined;
+  if (askBridge) {
+    return askBridge.setMode(action.botId, "ask", { threadId, modelSelection, updateBotDefault: Boolean(updateBotDefault) });
   }
   const body = { modelSelection, ...(updateBotDefault ? { updateBotDefault: true } : {}), ...(resetApprovalToAsk ? { resetApprovalToAsk: true } : {}) };
   const result = await api(`/api/bots/${action.botId}/tasks/${threadId}`, { method: "PATCH", body: JSON.stringify(body) }) as { bot?: unknown } | null;
@@ -205,10 +232,11 @@ export function useAiSwitchKeeper(input: { bots: readonly Bot[]; dispatch: (acti
       const bot = botOf(entry);
       if (threadBusy(bot, entry.intent.threadId)) return;
       const again = resendable(entry, bot);
-      void saveSwitch(entry.action).then((saved) => {
+      void saveSwitch(entry.action).then(({ saved, kept }) => {
         if (pending.get(key) !== entry) return;
         setPending(key, null);
         if (saved) latest.current.dispatch({ type: "botPatched", bot: saved as never });
+        if (kept) latest.current.dispatch(kept);
         if (again?.text) latest.current.dispatch({ type: "editMessage", botId: entry.intent.botId, threadId: entry.intent.threadId, messageId: again.id, text: again.text });
       }, (error: unknown) => {
         if (pending.get(key) !== entry) return;

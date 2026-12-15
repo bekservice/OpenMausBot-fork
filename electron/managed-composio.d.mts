@@ -7,12 +7,18 @@ export interface ManagedComposioCredentials {
 export interface ManagedComposioAccess { url: string; token: string }
 
 export declare const DEFAULT_MANAGED_COMPOSIO_BROKER_URL: string;
+export declare function managedComposioBrokerOff(environment?: Record<string, string | undefined>): boolean;
+export declare function ownComposioKey(credentials: ManagedComposioCredentials | null | undefined, environment?: Record<string, string | undefined>): boolean;
 export declare function managedComposioBrokerUrl(configured: string | undefined, shipped: boolean): string;
 export declare function normalizeManagedComposioBrokerUrl(value: unknown): string;
+/** Whether a token `issuedBy` one address may go to `current`: the same address, or another address of the same service. */
+export declare function sameManagedComposioBroker(issuedBy: unknown, current: unknown): boolean;
 export declare function managedComposioAccess(
   brokerUrl: string,
   credentials: ManagedComposioCredentials | null | undefined,
 ): ManagedComposioAccess | null;
+/** The server's environment: the service's URL whenever there is one (the Grok Bot link needs no installation), and the
+ * installation's token only when it holds one, without which connected apps stay off. */
 export declare function managedComposioChildEnvironment(
   brokerUrl: string,
   credentials: ManagedComposioCredentials | null | undefined,
@@ -30,3 +36,10 @@ export declare function ensureManagedComposioCredentials<T extends ManagedCompos
   existingCredentialTimeoutMs?: number;
   registrationTimeoutMs?: number;
 }): Promise<T>;
+/** The desktop app's check-in: nothing is sent while the person's own Composio project key is saved. */
+export declare function registerManagedComposio<T extends ManagedComposioCredentials>(options: {
+  brokerUrl: string;
+  updateCredentials: (derive: (credentials: T) => Promise<T>) => Promise<unknown>;
+  fetchImpl?: typeof fetch;
+  log?: (line: string) => void;
+}): Promise<unknown>;

@@ -1,35 +1,39 @@
-import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import {
-  access,
-  chmod,
-  mkdir,
-  mkdtemp,
-  open,
-  readFile,
-  rename,
-  rm,
-  stat,
-  statfs,
-  writeFile,
-} from "node:fs/promises";
+// Finding the Antigravity runtime to start, and installing Google's Antigravity CLI.
+//
+// Adapted from pingdotgg/t3code@b732621b51, MIT License, Copyright (c) 2026
+// T3 Tools Inc. (full text in third_party/t3-code/LICENSE); modified:
+//   - apps/server/src/provider/AntigravityInstallation.ts:57, 311-345, 922-966,
+//     985-999 (a CLI needs no harness sibling, the hourly look at the channel,
+//     and keeping an installed CLI that is newer than the channel's).
+// Every account runs the CLI this app installs from Google's channel, unless its CLI path names a program of its own;
+// with no copy of this app's installed, it runs the CLI the person installed themselves, when that is 1.5.1 or later.
+// The Classic runtime (`agy_acp_server`, 1.4.3) serves only editors on Google's allowlist: it is never installed or
+// started, its name means the CLI, and a computer that has it moves to the CLI through the engine updater. A saved `agy`
+// path runs that program only when it is Google's CLI 1.5.0 or later.
+import { access, readdir, readFile, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import { Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import { createInflateRaw } from "node:zlib";
 
-import { DATA_DIR } from "../config.ts";
+import { execFile } from "node:child_process";
+
+import { DATA_DIR, PROVIDER_CREDENTIAL_ENV, WORKSPACE_CREDENTIAL_ENV, stripControlPlaneEnv } from "../config.ts";
+import { liveCliCommands, outsideBoxOptions } from "../procs.ts";
 import { antigravityRuntimesRoot } from "../engine-roots.ts";
 import { augmentedPath } from "../env-path.ts";
 import {
   resolveAntigravityReleaseAsset,
   type AntigravityReleaseAsset,
 } from "./antigravity-release.ts";
-
-const FREE_SPACE_MARGIN = 256 * 1024 * 1024;
-const DOWNLOAD_TIMEOUT_MS = 45 * 60_000;
-const STAGING_PREFIX = ".install-";
+import { parseVersionTriple, versionAtLeast } from "./acp/version-probe.ts";
+import {
+  activeAntigravityCli,
+  installAntigravityCli,
+  type AntigravityInstallStep,
+  isAntigravityCliName,
+  pruneAntigravityCliReleases,
+} from "./antigravity-cli-install.ts";
+import { antigravityCliTarget, latestAntigravityCliRelease, type AntigravityCliReleaseAsset } from "./antigravity-cli-release.ts";
+import { compiledProgramOutsideApp, foundAntigravityCliNames } from "./antigravity-found-cli.ts";
 
 /** Windows refuses to rename or delete a held file with EPERM/EBUSY/EACCES, not "in use" (a just-stopped runtime, an antivirus scan). */
 export function transientWindowsFileError(error: unknown): boolean {
@@ -41,6 +45,8 @@ export interface RetryOptions {
   attempts?: number;
   delayMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** Which errors are worth another try; Windows file locks by default. */
+  retryable?: (error: unknown) => boolean;
 }
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -48,11 +54,12 @@ const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, 
 export async function retryOnWindowsFileLock<T>(step: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
   const attempts = options.attempts ?? 8;
   const sleep = options.sleep ?? wait;
+  const retryable = options.retryable ?? transientWindowsFileError;
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await step();
     } catch (error) {
-      if (attempt >= attempts || !transientWindowsFileError(error)) throw error;
+      if (attempt >= attempts || !retryable(error)) throw error;
       await sleep(Math.min(2_000, (options.delayMs ?? 250) * 2 ** (attempt - 1)));
     }
   }
@@ -60,9 +67,13 @@ export async function retryOnWindowsFileLock<T>(step: () => Promise<T>, options:
 
 const INSTALL_RECORD = ".install-complete.json";
 
+const UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+const CLI_VERSION_PROBE_MS = 5_000;
+
 export interface AntigravityRuntime {
   executablePath: string;
-  harnessPath: string;
+  /** Null for the native CLI, which embeds the harness and runs as `agy acp`. */
+  harnessPath: string | null;
   source: "managed" | "override" | "path";
   version: string | null;
 }
@@ -70,9 +81,16 @@ export interface AntigravityRuntime {
 export class AntigravitySetupError extends Error {
   readonly status = 409;
 
-  constructor(message: string) {
+  /** Nothing is installed that could run: the card's install is the next step, not a failure to show. */
+  readonly missing: boolean;
+  /** The person's own CLI found here, too old to run. */
+  readonly old: { path: string; version: string } | undefined;
+
+  constructor(message: string, missing = false, old?: { path: string; version: string }) {
     super(message);
     this.name = "AntigravitySetupError";
+    this.missing = missing;
+    this.old = old;
   }
 }
 
@@ -85,12 +103,14 @@ interface InstallRecord {
 
 export interface AntigravityInstallOptions {
   baseDir?: string;
-  asset?: AntigravityReleaseAsset | null;
+  /** The native CLI release to install, instead of asking Google's channel. */
+  cliRelease?: AntigravityCliReleaseAsset | null;
   fetchImpl?: typeof fetch;
   validate?: (runtime: AntigravityRuntime, expectedVersion: string) => Promise<void>;
 }
 
 const installs = new Map<string, Promise<AntigravityRuntime>>();
+const installSteps = new Map<string, AntigravityInstallStep>();
 
 function runtimeRoot(baseDir = DATA_DIR): string {
   return join(antigravityRuntimesRoot(baseDir), `${process.platform}-${process.arch}`);
@@ -146,336 +166,291 @@ function pathCandidates(binary: string, env: NodeJS.ProcessEnv): string[] {
     .map((part) => resolve(part, binary));
 }
 
-async function externalRuntime(candidate: string, source: "override" | "path"): Promise<AntigravityRuntime | null> {
-  const names = executableNames();
-  const executablePath = resolve(candidate);
-  const harnessPath = join(dirname(executablePath), names.harness);
-  if (!(await executableFile(executablePath)) || !(await executableFile(harnessPath))) return null;
-  return { executablePath, harnessPath, source, version: null };
+const cliVersions = new Map<string, { stamp: string; version: string | null }>();
+
+const CLI_NOT_INSTALLED = "The Google Antigravity CLI is not installed yet. Install it here.";
+
+/** Security: a program a path names never gets the server's, the workspace's or a provider's credentials. */
+function versionProbeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const probe = { ...env };
+  stripControlPlaneEnv(probe);
+  const credentials = new Set([...WORKSPACE_CREDENTIAL_ENV, ...PROVIDER_CREDENTIAL_ENV].map((key) => key.toUpperCase()));
+  for (const key of Object.keys(probe)) if (credentials.has(key.toUpperCase())) delete probe[key];
+  return probe;
 }
 
-/** Legacy `agy` commands (saved absolute paths, Windows shims) migrate without editing user config. */
+/** The version a program reports to `--version`, whatever release it names. */
+async function reportedCliVersion(executablePath: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  const info = await stat(executablePath);
+  const stamp = `${info.size}:${info.mtimeMs}`;
+  const known = cliVersions.get(executablePath);
+  if (known?.stamp === stamp) return known.version;
+  // Security: the probe runs outside the bot box, so the program-trust rule decides whether it may run at all.
+  const options = outsideBoxOptions(executablePath, { env: versionProbeEnv(env), timeout: CLI_VERSION_PROBE_MS, killSignal: "SIGKILL" as const, maxBuffer: 64 * 1024, windowsHide: true, encoding: "utf8" as const });
+  const output = await new Promise<string | null>((done) => {
+    execFile(executablePath, ["--version"], options, (error, stdout, stderr) => done(error ? null : `${stdout}\n${stderr}`));
+  });
+  // A probe that failed or ran out of time (a first start of a large CLI) is asked again next time.
+  if (output === null) return null;
+  const version = parseVersionTriple(output)?.join(".") ?? null;
+  if (cliVersions.size >= 32) cliVersions.delete(cliVersions.keys().next().value!);
+  cliVersions.set(executablePath, { stamp, version });
+  return version;
+}
+
+const servesAcp = (version: string | null): version is string => version !== null && versionAtLeast(parseVersionTriple(version)!, [1, 5, 0]);
+
+/** The version a custom `antigravity` executable reports, when it is 1.5.0 or newer: only those serve ACP themselves. */
+async function nativeCliVersion(executablePath: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  const version = await reportedCliVersion(executablePath, env);
+  return servesAcp(version) ? version : null;
+}
+
+async function externalRuntime(candidate: string, source: "override" | "path", env?: NodeJS.ProcessEnv): Promise<AntigravityRuntime | null> {
+  const names = executableNames();
+  const executablePath = resolve(candidate);
+  if (!(await executableFile(executablePath))) return null;
+  const harnessPath = join(dirname(executablePath), names.harness);
+  if (await executableFile(harnessPath)) return { executablePath, harnessPath, source, version: null };
+  if (env === undefined || !isAntigravityCliName(executablePath)) return null;
+  const version = await nativeCliVersion(executablePath, env);
+  return version === null ? null : { executablePath, harnessPath: null, source, version };
+}
+
+/** The Antigravity CLI the person installed on this machine themselves, found on PATH: the first compiled program under
+ * its name that reports a version, preferring one that serves ACP (1.5.0 or later). A program the server may not run
+ * outside the bot box is passed over. */
+export async function foundAntigravityCli(env: NodeJS.ProcessEnv = { ...process.env, PATH: augmentedPath() }): Promise<AntigravityRuntime | null> {
+  let older: AntigravityRuntime | null = null;
+  for (const name of foundAntigravityCliNames()) {
+    for (const candidate of pathCandidates(name, env)) {
+      const found = await ownCliAt(candidate, env, "path");
+      if (found && servesAcp(found.version)) return found;
+      older ??= found;
+    }
+  }
+  return older;
+}
+
+/** The person's own Antigravity CLI at `path`, with the version it reports; null for anything else there. */
+async function ownCliAt(path: string, env: NodeJS.ProcessEnv, source: "path" | "override"): Promise<AntigravityRuntime | null> {
+  if (!(await executableFile(path)) || !(await compiledProgramOutsideApp(path))) return null;
+  const version = await reportedCliVersion(path, env).catch(() => null);
+  return version === null ? null : { executablePath: path, harnessPath: null, source, version };
+}
+
+/** Whether the person's own Antigravity CLI here can run this app's accounts. */
+export function foundCliServes(found: AntigravityRuntime | null): found is AntigravityRuntime {
+  return found !== null && antigravityServesThisApp(found.version);
+}
+
+/** Whether the engine's CLI path asks for the native CLI this app installs: the bare name, as the CLI itself is named. */
+export function isAntigravityNativeAlias(cli: string | undefined): boolean {
+  const name = cli?.trim() ?? "";
+  return !/[\\/]/u.test(name) && isAntigravityCliName(name);
+}
+
+/** Whether the engine's CLI path asks for the pinned runtime this app installs and never the native CLI: the runtime's
+ * name with no extension, which names no program on PATH. */
+export function isAntigravityPinnedAlias(cli: string | undefined): boolean {
+  return /^agy_acp_server$/iu.test(cli?.trim() ?? "");
+}
+
+const LEGACY_AGY = /(?:^|[\\/])agy(?:\.(?:cmd|bat|exe|ps1))?$/iu;
+
+/** Whether a CLI path names Google's CLI by its `agy` name, which resolves as Antigravity does rather than as typed. */
+export function isAntigravityAgyPath(cli: string | undefined): boolean {
+  return LEGACY_AGY.test(cli?.trim() ?? "");
+}
+
+/** Whether an instance with this CLI path runs the native CLI, or would once installed, told from files alone: unlike
+ * resolving it, this starts no program. */
+export async function antigravityPathRunsNativeCli(cli: string | undefined, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const override = cli?.trim();
+  if (isAntigravityNativeAlias(override) || isAntigravityPinnedAlias(override)) return true;
+  if (override && override !== "agy" && !LEGACY_AGY.test(override)) {
+    for (const candidate of pathCandidates(override, env)) {
+      const executablePath = resolve(candidate);
+      if (!(await executableFile(executablePath))) continue;
+      return isAntigravityCliName(executablePath) && !(await executableFile(join(dirname(executablePath), executableNames().harness)));
+    }
+    return isAntigravityCliName(override);
+  }
+  return true;
+}
+
+/** The oldest Antigravity release that serves every ACP client by its own name: older ones keep some or all of their
+ * models for editors on Google's allowlist. */
+export const ANTIGRAVITY_MIN_VERSION = [1, 5, 1] as const;
+
+/** Whether a runtime that reports `version` serves this app; a version that names no release is left to the runtime. */
+export function antigravityServesThisApp(version: string | null | undefined): boolean {
+  const triple = parseVersionTriple(version ?? "");
+  return triple === null || versionAtLeast(triple, [...ANTIGRAVITY_MIN_VERSION]);
+}
+
+function antigravityTooOldMessage(version: string): string {
+  return `Antigravity ${version.replace(/^agy_acp_server_/u, "")} serves only editors on Google's allowlist. Install Google's Antigravity CLI ${ANTIGRAVITY_MIN_VERSION.join(".")} or later here, then sign in with Google again.`;
+}
+
+/** Throws for an `initialize` answer from a runtime too old to serve this app, by the version it reports. */
+export function refuseAntigravityTooOld(initialized: unknown): void {
+  const version = (initialized as { agentInfo?: { version?: unknown } } | null)?.agentInfo?.version;
+  if (typeof version === "string" && !antigravityServesThisApp(version)) throw new AntigravitySetupError(antigravityTooOldMessage(version));
+}
+
+function servedHere(runtime: AntigravityRuntime): AntigravityRuntime {
+  if (!antigravityServesThisApp(runtime.version)) throw new AntigravitySetupError(antigravityTooOldMessage(runtime.version!));
+  return runtime;
+}
+
+/** A saved `agy` path runs that program when it is Google's CLI 1.5.0 or later; otherwise, like Windows shims and the
+ * retired Classic runtime's name, it runs what an account with no path runs. A custom path runs that program, checked
+ * again by the version it reports when it starts. */
 export async function resolveAntigravityRuntime(
   binaryPath?: string,
   env: NodeJS.ProcessEnv = process.env,
   baseDir = DATA_DIR,
 ): Promise<AntigravityRuntime> {
   const override = binaryPath?.trim();
-  const legacyCli = override !== undefined && /(?:^|[\\/])agy(?:\.(?:cmd|bat|exe|ps1))?$/iu.test(override);
-  if (override && override !== "agy") {
+  const legacyCli = override !== undefined && LEGACY_AGY.test(override);
+  if (legacyCli && /[\\/]/u.test(override)) {
+    const own = await ownCliAt(resolve(override), env, "override");
+    if (own && servesAcp(own.version)) return servedHere(own);
+  }
+  if (override && override !== "agy" && !isAntigravityNativeAlias(override) && !isAntigravityPinnedAlias(override)) {
     for (const candidate of pathCandidates(override, env)) {
-      const found = await externalRuntime(candidate, "override");
-      if (found) return found;
+      const found = await externalRuntime(candidate, "override", env);
+      if (found) return servedHere(found);
     }
     if (!legacyCli) {
-      throw new AntigravitySetupError(
-        "The custom Antigravity ACP executable or its localharness_external sibling is missing.",
-      );
+      throw new AntigravitySetupError("The custom Antigravity ACP executable or its localharness_external sibling is missing. Google's Antigravity CLI, under its name antigravity, needs no sibling.");
     }
   }
-
-  const asset = resolveAntigravityReleaseAsset();
-  if (asset) {
-    const managed = await completedRelease(join(runtimeRoot(baseDir), "versions", asset.sha256), asset);
-    if (managed) return managed;
+  const installedCli = await activeAntigravityCli(runtimeRoot(baseDir));
+  if (installedCli) return servedHere(installedCli);
+  const found = await foundAntigravityCli(env);
+  if (found && servesAcp(found.version)) return servedHere(found);
+  if (found) {
+    throw new AntigravitySetupError(`The Antigravity CLI at ${found.executablePath} is ${found.version}; ${ANTIGRAVITY_MIN_VERSION.join(".")} or later is needed. Install it here, or update that one.`,
+      true, { path: found.executablePath, version: found.version! });
   }
-  const names = executableNames();
-  for (const candidate of pathCandidates(names.executable, env)) {
-    const found = await externalRuntime(candidate, "path");
-    if (found) return found;
+  if (!antigravityManagedInstallAvailable()) {
+    throw new AntigravitySetupError(`Google does not publish the Antigravity CLI for ${process.platform}-${process.arch}. Set a custom executable path.`);
   }
-  if (!asset) {
-    throw new AntigravitySetupError(
-      `Google does not publish an Antigravity runtime for ${process.platform}-${process.arch}. Set a custom executable path.`,
-    );
-  }
-  throw new AntigravitySetupError(legacyCli
-    ? "Antigravity now uses Google's official runtime. Choose Install official Antigravity, then Sign in with Google. Your previous agy login is not copied."
-    : "Antigravity is not installed. Install the official Google runtime to continue.");
+  throw new AntigravitySetupError(CLI_NOT_INSTALLED, true);
 }
 
-interface PinnedZipEntry {
-  name: string;
-  compression: 0 | 8;
-  compressedBytes: number;
-  uncompressedBytes: number;
-  localHeaderOffset: number;
-  externalAttributes: number;
-}
-
-const EOCD_SIGNATURE = 0x06054b50;
-const CENTRAL_SIGNATURE = 0x02014b50;
-const LOCAL_SIGNATURE = 0x04034b50;
-const MAX_EOCD_BYTES = 22 + 0xffff;
-
-/** Reads the ZIP directory without loading the 300 MiB archive; after the SHA pin, only the manifest's two flat members pass. */
-async function pinnedZipEntries(path: string): Promise<PinnedZipEntry[]> {
-  const handle = await open(path, "r");
-  try {
-    const info = await handle.stat();
-    const tailBytes = Math.min(info.size, MAX_EOCD_BYTES);
-    const tail = Buffer.alloc(tailBytes);
-    const tailOffset = info.size - tailBytes;
-    if ((await handle.read(tail, 0, tailBytes, tailOffset)).bytesRead !== tailBytes) {
-      throw new Error("The verified archive was truncated.");
-    }
-    let eocd = -1;
-    for (let cursor = tail.length - 22; cursor >= 0; cursor -= 1) {
-      if (
-        tail.readUInt32LE(cursor) === EOCD_SIGNATURE
-        && cursor + 22 + tail.readUInt16LE(cursor + 20) === tail.length
-      ) {
-        eocd = cursor;
-        break;
-      }
-    }
-    if (eocd < 0) throw new Error("The verified archive has no valid ZIP directory.");
-    const disk = tail.readUInt16LE(eocd + 4);
-    const directoryDisk = tail.readUInt16LE(eocd + 6);
-    const diskEntries = tail.readUInt16LE(eocd + 8);
-    const entryCount = tail.readUInt16LE(eocd + 10);
-    const directoryBytes = tail.readUInt32LE(eocd + 12);
-    const directoryOffset = tail.readUInt32LE(eocd + 16);
-    const eocdOffset = tailOffset + eocd;
-    if (
-      disk !== 0 || directoryDisk !== 0 || diskEntries !== entryCount || entryCount !== 2
-      || directoryBytes === 0xffffffff || directoryOffset === 0xffffffff
-      || directoryOffset + directoryBytes > eocdOffset
-    ) throw new Error("The verified archive uses an unsupported ZIP layout.");
-
-    const directory = Buffer.alloc(directoryBytes);
-    if ((await handle.read(directory, 0, directoryBytes, directoryOffset)).bytesRead !== directoryBytes) {
-      throw new Error("The verified archive directory was truncated.");
-    }
-    const entries: PinnedZipEntry[] = [];
-    let cursor = 0;
-    while (cursor < directory.length) {
-      if (cursor + 46 > directory.length || directory.readUInt32LE(cursor) !== CENTRAL_SIGNATURE) {
-        throw new Error("The verified archive directory is invalid.");
-      }
-      const flags = directory.readUInt16LE(cursor + 8);
-      const compression = directory.readUInt16LE(cursor + 10);
-      const compressedBytes = directory.readUInt32LE(cursor + 20);
-      const uncompressedBytes = directory.readUInt32LE(cursor + 24);
-      const nameBytes = directory.readUInt16LE(cursor + 28);
-      const extraBytes = directory.readUInt16LE(cursor + 30);
-      const commentBytes = directory.readUInt16LE(cursor + 32);
-      const startDisk = directory.readUInt16LE(cursor + 34);
-      const externalAttributes = directory.readUInt32LE(cursor + 38);
-      const localHeaderOffset = directory.readUInt32LE(cursor + 42);
-      const next = cursor + 46 + nameBytes + extraBytes + commentBytes;
-      if (
-        next > directory.length || startDisk !== 0 || (flags & 1) !== 0
-        || (compression !== 0 && compression !== 8)
-        || compressedBytes === 0xffffffff || uncompressedBytes === 0xffffffff
-        || localHeaderOffset === 0xffffffff
-      ) throw new Error("The verified archive contains an unsupported ZIP member.");
-      entries.push({
-        name: directory.subarray(cursor + 46, cursor + 46 + nameBytes).toString("utf8"),
-        compression,
-        compressedBytes,
-        uncompressedBytes,
-        localHeaderOffset,
-        externalAttributes,
-      });
-      cursor = next;
-    }
-    if (entries.length !== entryCount) throw new Error("The verified archive member count is invalid.");
-    return entries;
-  } finally {
-    await handle.close();
-  }
-}
-
-async function zipEntryDataOffset(path: string, entry: PinnedZipEntry): Promise<number> {
-  const handle = await open(path, "r");
-  try {
-    const header = Buffer.alloc(30);
-    if ((await handle.read(header, 0, header.length, entry.localHeaderOffset)).bytesRead !== header.length) {
-      throw new Error("A verified archive member header was truncated.");
-    }
-    const nameBytes = header.readUInt16LE(26);
-    const extraBytes = header.readUInt16LE(28);
-    if (
-      header.readUInt32LE(0) !== LOCAL_SIGNATURE
-      || header.readUInt16LE(8) !== entry.compression
-      || (header.readUInt16LE(6) & 1) !== 0
-    ) throw new Error("A verified archive member header is invalid.");
-    const name = Buffer.alloc(nameBytes);
-    if ((await handle.read(name, 0, nameBytes, entry.localHeaderOffset + 30)).bytesRead !== nameBytes) {
-      throw new Error("A verified archive member name was truncated.");
-    }
-    if (name.toString("utf8") !== entry.name) throw new Error("A verified archive member name did not match its directory.");
-    return entry.localHeaderOffset + 30 + nameBytes + extraBytes;
-  } finally {
-    await handle.close();
-  }
-}
-
-async function extractPinnedArchive(
-  archivePath: string,
-  outputDirectory: string,
-  asset: AntigravityReleaseAsset,
-): Promise<void> {
-  const expected = new Map([
-    [asset.executable.name, asset.executable.bytes],
-    [asset.harness.name, asset.harness.bytes],
-  ]);
-  const seen = new Set<string>();
-  for (const entry of await pinnedZipEntries(archivePath)) {
-    const expectedBytes = expected.get(entry.name);
-    const unixType = (entry.externalAttributes >>> 16) & 0o170000;
-    if (
-      expectedBytes === undefined || seen.has(entry.name)
-      || entry.name.includes("/") || entry.name.includes("\\")
-      || (unixType !== 0 && unixType !== 0o100000)
-      || entry.uncompressedBytes !== expectedBytes || entry.compressedBytes <= 0
-    ) throw new Error("The archive contains an unexpected or unsafe file.");
-    seen.add(entry.name);
-    const dataOffset = await zipEntryDataOffset(archivePath, entry);
-    let bytes = 0;
-    const counter = new Transform({
-      transform(chunk, _encoding, callback) {
-        bytes += chunk.length;
-        callback(bytes <= expectedBytes ? null : new Error("An extracted file exceeded its pinned size."), chunk);
-      },
-    });
-    const source = createReadStream(archivePath, {
-      start: dataOffset,
-      end: dataOffset + entry.compressedBytes - 1,
-    });
-    const destination = createWriteStream(join(outputDirectory, entry.name), { flags: "wx", mode: 0o700 });
-    if (entry.compression === 8) await pipeline(source, createInflateRaw(), counter, destination);
-    else await pipeline(source, counter, destination);
-    if (bytes !== expectedBytes) throw new Error("An extracted file was truncated.");
-  }
-  if (seen.size !== 2) throw new Error("The archive is missing an expected file.");
-}
-
+/** Google's Antigravity CLI from its update channel, or this app's newer copy of it. Any failure is thrown: nothing
+ * stands in for the CLI. */
 async function installOnce(options: AntigravityInstallOptions): Promise<AntigravityRuntime> {
-  const asset = options.asset === undefined ? resolveAntigravityReleaseAsset() : options.asset;
-  if (!asset) throw new Error(`Google does not publish an Antigravity runtime for ${process.platform}-${process.arch}.`);
   const root = runtimeRoot(options.baseDir);
-  const versions = join(root, "versions");
-  const destination = join(versions, asset.sha256);
-  await mkdir(versions, { recursive: true, mode: 0o700 });
-  const existing = await completedRelease(destination, asset);
-  if (existing) {
-    await options.validate?.(existing, asset.version);
-    return existing;
+  if (!antigravityCliTarget(process.platform, process.arch)) {
+    throw new Error(`Google does not publish the Antigravity CLI for ${process.platform}-${process.arch}. Set a custom executable path.`);
   }
-
-  try {
-    const disk = await statfs(versions, { bigint: true });
-    const required = BigInt(asset.archiveBytes + asset.executable.bytes + asset.harness.bytes + FREE_SPACE_MARGIN);
-    if (disk.bavail * disk.bsize < required) {
-      throw new Error(`Antigravity needs at least ${Math.ceil(Number(required) / 1024 / 1024)} MiB of free space to install.`);
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message.includes("Antigravity needs")) throw error;
-    // statfs is unavailable on a few filesystems.
+  const active = await activeAntigravityCli(root);
+  const release = options.cliRelease !== undefined ? options.cliRelease : await latestAntigravityCliRelease({ fetchImpl: options.fetchImpl });
+  if (!release) throw new Error("Could not find a native Antigravity CLI release. Check the network connection and try again.");
+  if (active?.version && isNewer(active.version, release.version)) {
+    await options.validate?.(active, active.version);
+    return active;
   }
-
-  // Another process may be installing into this versions folder; the in-memory map cannot protect its staging dir.
-  const staging = await mkdtemp(join(versions, `${STAGING_PREFIX}${randomUUID()}-`));
-  let failed = false;
-  try {
-    const archivePath = join(staging, "download.zip");
-    const runtimeDirectory = join(staging, "runtime");
-    await mkdir(runtimeDirectory, { mode: 0o700 });
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
-    timeout.unref?.();
-    try {
-      const response = await (options.fetchImpl ?? fetch)(asset.url, { signal: controller.signal, redirect: "follow" });
-      if (!response.ok || !response.body) throw new Error(`Google download failed (${response.status}).`);
-      const finalUrl = new URL(response.url || asset.url);
-      if (finalUrl.protocol !== "https:" || finalUrl.hostname !== "dl.google.com") {
-        throw new Error("The Antigravity download redirected outside dl.google.com.");
-      }
-      const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
-      const length = response.headers.get("content-length");
-      if ((!encoding || encoding === "identity") && length && Number(length) !== asset.archiveBytes) {
-        throw new Error("The Antigravity download size did not match the pinned release.");
-      }
-      const handle = await open(archivePath, "wx", 0o600);
-      const hash = createHash("sha256");
-      let downloaded = 0;
-      try {
-        for await (const raw of response.body as unknown as AsyncIterable<Uint8Array>) {
-          const chunk = Buffer.from(raw);
-          if (downloaded + chunk.length > asset.archiveBytes) {
-            throw new Error("The Antigravity download exceeded its pinned size.");
-          }
-          let offset = 0;
-          while (offset < chunk.length) {
-            const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset, null);
-            if (bytesWritten <= 0) throw new Error("The Antigravity download could not be written completely.");
-            offset += bytesWritten;
-          }
-          hash.update(chunk);
-          downloaded += chunk.length;
-        }
-      } finally {
-        await handle.close();
-      }
-      if (downloaded !== asset.archiveBytes || hash.digest("hex") !== asset.sha256) {
-        throw new Error("The Antigravity download failed its SHA-256 or size check. Nothing was installed.");
-      }
-    } finally {
-      clearTimeout(timeout);
-    }
-    await extractPinnedArchive(archivePath, runtimeDirectory, asset);
-    if (process.platform !== "win32") {
-      await chmod(join(runtimeDirectory, asset.executable.name), 0o755);
-      await chmod(join(runtimeDirectory, asset.harness.name), 0o755);
-    }
-    const candidate: AntigravityRuntime = {
-      executablePath: join(runtimeDirectory, asset.executable.name),
-      harnessPath: join(runtimeDirectory, asset.harness.name),
-      source: "managed",
-      version: asset.version,
-    };
-    await options.validate?.(candidate, asset.version);
-    const record: InstallRecord = {
-      sha256: asset.sha256,
-      version: asset.version,
-      executable: asset.executable,
-      harness: asset.harness,
-    };
-    await writeFile(join(runtimeDirectory, INSTALL_RECORD), `${JSON.stringify(record)}\n`, { flag: "wx", mode: 0o600 });
-    try {
-      await retryOnWindowsFileLock(() => rename(runtimeDirectory, destination));
-    } catch (error) {
-      const winner = await completedRelease(destination, asset);
-      if (!winner) throw error;
-    }
-    const installed = await completedRelease(destination, asset);
-    if (!installed) throw new Error("The installed Antigravity runtime is incomplete.");
-    return installed;
-  } catch (error) {
-    failed = true;
-    throw error;
-  } finally {
-    // Cleanup must never replace the real error; only this attempt's directory is touched.
-    try {
-      await retryOnWindowsFileLock(() => rm(staging, { recursive: true, force: true }));
-    } catch (cleanupError) {
-      const detail = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-      console.warn(`antigravity: could not remove the install folder ${staging} (${detail})${failed ? "" : "; the install itself succeeded"}`);
-    }
-  }
+  const installed = await installAntigravityCli(release, {
+    root, fetchImpl: options.fetchImpl, validate: options.validate, retry: retryOnWindowsFileLock, progress: (step) => installSteps.set(root, step),
+  });
+  await pruneAntigravityCliReleases(root, runningFrom).catch(() => []);
+  return installed;
 }
 
+function isNewer(version: string, than: string): boolean {
+  const left = parseVersionTriple(version), right = parseVersionTriple(than);
+  return left !== null && right !== null && versionAtLeast(left, right) && left.join(".") !== right.join(".");
+}
+
+/** One install at a time, so the card's install asked during the updater's (or the other way round) finds that release in
+ * place instead of downloading it again. */
 export function installAntigravityRuntime(options: AntigravityInstallOptions = {}): Promise<AntigravityRuntime> {
   const key = runtimeRoot(options.baseDir);
   const existing = installs.get(key);
   if (existing) return existing;
-  const running = installOnce(options).finally(() => installs.delete(key));
+  const running = installOnce(options).finally(() => { installs.delete(key); installSteps.delete(key); });
   installs.set(key, running);
   return running;
 }
 
+/** Where the install running on this computer now is, once it has begun downloading. */
+export function antigravityInstallStep(baseDir?: string): AntigravityInstallStep | undefined {
+  return installSteps.get(runtimeRoot(baseDir));
+}
+
+/** An install is running on this computer now. */
+export function antigravityInstallRunning(baseDir?: string): boolean {
+  return installs.has(runtimeRoot(baseDir));
+}
+
+/** No Antigravity CLI here, and no Classic runtime this app installed (a computer that has one moves to the CLI through
+ * antigravityCliUpdate). Starts no program. */
+export async function antigravityNothingInstalled(baseDir = DATA_DIR): Promise<boolean> {
+  return !(await activeAntigravityCli(runtimeRoot(baseDir))) && (await antigravityClassicVersion(baseDir)) === null;
+}
+
+let channelAnswer: { at: number; version: string } | undefined;
+
+/** The version to update from when Google's channel has a newer CLI than the one installed here, or when this computer
+ * still has only the retired Classic runtime: every account moves to the CLI. The channel's answer is kept for an hour,
+ * so an update found while the engine is busy is still there on the next look; a channel that did not answer is asked
+ * again. */
+export async function antigravityCliUpdate(options: {
+  baseDir?: string; now?: number; latest?: () => Promise<AntigravityCliReleaseAsset | null>; asset?: AntigravityReleaseAsset | null;
+} = {}): Promise<string | null> {
+  const root = runtimeRoot(options.baseDir);
+  const active = await activeAntigravityCli(root);
+  const pinned = options.asset === undefined ? resolveAntigravityReleaseAsset() : options.asset;
+  const from = active?.version ?? (await antigravityClassicVersion(options.baseDir, pinned));
+  if (!from) return null;
+  const now = options.now ?? Date.now();
+  if (channelAnswer === undefined || now - channelAnswer.at >= UPDATE_CHECK_INTERVAL_MS || now < channelAnswer.at) {
+    const latest = await (options.latest ?? latestAntigravityCliRelease)();
+    if (!latest) return null;
+    channelAnswer = { at: now, version: latest.version };
+  }
+  if (!active) return from;
+  return active.version && isNewer(channelAnswer.version, active.version) ? active.version : null;
+}
+
+/** The Antigravity CLI this app installed here and the newest on Google's channel (null until the channel answers), for
+ * Update all's row; null when this app installed none here. Starts no program. */
+export async function antigravityCliVersions(options: Parameters<typeof antigravityCliUpdate>[0] = {}): Promise<{ current: string; latest: string | null } | null> {
+  const active = await activeAntigravityCli(runtimeRoot(options.baseDir));
+  const current = active?.version ?? (await antigravityClassicVersion(options.baseDir));
+  if (!current) return null;
+  await antigravityCliUpdate(options).catch(() => null);
+  return { current, latest: channelAnswer?.version ?? null };
+}
+
+/** Whether a process this server started runs a program from `directory`. */
+function runningFrom(directory: string): boolean {
+  const root = resolve(directory);
+  for (const line of liveCliCommands()) {
+    if (line.some((part) => typeof part === "string" && resolve(part).startsWith(root))) return true;
+  }
+  return false;
+}
+
+/** The newest Classic runtime this app installed here, which no account runs any more; null when there is none. */
+async function antigravityClassicVersion(baseDir = DATA_DIR, asset = resolveAntigravityReleaseAsset()): Promise<string | null> {
+  const versions = join(runtimeRoot(baseDir), "versions");
+  if (asset && await completedRelease(join(versions, asset.sha256), asset)) return asset.version;
+  const found: string[] = [];
+  for (const name of await readdir(versions).catch(() => [] as string[])) {
+    try {
+      const record = JSON.parse(await readFile(join(versions, name, INSTALL_RECORD), "utf8")) as Partial<InstallRecord>;
+      if (record.sha256 === name && typeof record.version === "string") found.push(record.version);
+    } catch {}
+  }
+  return found.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0] ?? null;
+}
+
 export function antigravityManagedInstallAvailable(): boolean {
-  return resolveAntigravityReleaseAsset() !== null;
+  return antigravityCliTarget(process.platform, process.arch) !== null;
 }

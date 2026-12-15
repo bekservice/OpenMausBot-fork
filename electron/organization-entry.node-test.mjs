@@ -6,6 +6,7 @@ import { patchOrganizationUpdater } from "../scripts/patch-organization-updater.
 import environments from "./environments.cjs";
 import localOrigin from "./local-origin.cjs";
 import { createOrganizationEntry, isOrganizationDeepLink, takeOrganizationDeepLink, organizationRestartIntent, withOrganizationRestartIntent, withoutOrganizationRestartIntent } from "./organization-entry.mjs";
+import { withPlacePage } from "./place-page-test-fixture.mjs";
 
 const remote = { id: "old", name: "Old cloud", origin: "https://old.example" };
 const companion = { endpoint: "https://c-old.openmausbot.com", serverName: "Old computer", deviceId: "device-a" };
@@ -48,7 +49,7 @@ test("consuming a launch action prevents it replaying on a later restart without
 
 test("desktop relaunch accepts every platform once, guards its sender, and preserves consumed arguments and normal shutdown", () => {
   const main = readFileSync(new URL("./main.mjs", import.meta.url), "utf8");
-  const source = main.slice(main.indexOf('ipcMain.handle("desktop:relaunch"'), main.indexOf('ipcMain.handle("speech:start"'))
+  const source = main.slice(main.indexOf('ipcMain.handle("desktop:relaunch"'), main.indexOf("const talk = installTalk("))
     + main.slice(main.indexOf("function requireMainWindowSender("), main.indexOf('ipcMain.handle("desktop-remote:state"'));
   const argv = ["/fixture/OpenMausBot", "--fixture", "openmausbot://organization", "openmausbot://organization?ignored"];
   takeOrganizationDeepLink(argv);
@@ -58,14 +59,14 @@ test("desktop relaunch accepts every platform once, guards its sender, and prese
     const handlers = new Map(), timers = [], calls = [];
     const frame = { url: `${origin}/` }, contents = { mainFrame: frame, getURL: () => `${origin}/` };
     const mainWindow = { webContents: contents, isDestroyed: () => false };
-    runInNewContext(source, {
+    runInNewContext(source, withPlacePage({
       localOnly: localOrigin.localOnly, mainWindow, desktopShutdownStarted: false,
       ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
       BrowserWindow: { fromWebContents: sender => sender === contents ? mainWindow : null },
       process: { platform, argv },
       app: { relaunch: options => calls.push(Array.from(options.args)), quit: () => calls.push("quit") },
       setTimeout: (callback, delay) => { assert.equal(delay, 250); timers.push(callback); return { unref() {} }; },
-    });
+    }));
     const relaunch = handlers.get("desktop:relaunch");
     for (const event of [
       { sender: contents, senderFrame: { url: "https://remote.example.test/" } },
@@ -206,7 +207,8 @@ test("native entry checks owned server readiness before creating, sending to, or
   const navigation = main.slice(main.indexOf("  openLocalSettings: async () => {"), main.indexOf("  relaunch: relaunchAfterDesktopRemoteChange"));
   assert.match(navigation, /if \(!serverReady\) throw new Error\(/);
   const guard = navigation.indexOf("if (!serverReady)");
-  for (const action of ["createWindow(", "win.webContents.send(", "win.loadURL("]) {
+  // openSettingsIn sends to this computer's page in the window, or loads it there.
+  for (const action of ["createWindow(", 'openSettingsIn(win, "organization")']) {
     assert.ok(navigation.indexOf(action) > guard, `${action} must follow the owned-server guard`);
   }
 });
@@ -214,9 +216,9 @@ test("native entry checks owned server readiness before creating, sending to, or
 test("startup delivers a pending organisation action before default navigation and falls back after cancellation", () => {
   const main = readFileSync(new URL("./main.mjs", import.meta.url), "utf8");
   const startup = main.slice(main.indexOf("  let restoredOrganizationEntry = false;"), main.indexOf("  // Reconcile incomplete setup"));
-  assert.ok(startup.indexOf("await deliverOrganizationEntry()") < startup.indexOf("await showHome()"));
+  assert.ok(startup.indexOf("await deliverOrganizationEntry()") < startup.indexOf("await showStartPlace()"));
   // A launch from the login item lending added opens no window: lending runs out of sight until the person opens it.
-  assert.match(startup, /if \(!hiddenStart && !restoredOrganizationEntry && !deliveredOrganizationEntry && !deliveredCloudEntry\) await showHome\(\);/);
+  assert.match(startup, /if \(!hiddenStart && !restoredOrganizationEntry && !deliveredOrganizationEntry && !deliveredCloudEntry\) await showStartPlace\(\);/);
 });
 
 test("concurrent links share one confirmation and stale confirmations cannot change a new selection", async () => {

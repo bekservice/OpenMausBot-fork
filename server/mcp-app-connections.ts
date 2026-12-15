@@ -1,13 +1,15 @@
 // OMB's own connections to MCP app servers: they read an app's UI resource and run its view's calls long
-// after the turn that called the tool has ended. A command server is spawned with the probe environment.
+// after the turn that called the tool has ended. A command server is spawned with the probe environment, and where the
+// bots' turns are boxed it is started as they start it: in the bot box (as server/mcp-probe.ts does for Test).
 import { createHash } from "node:crypto";
 
 import { APP_EXTENSION_KEY } from "../shared/app.ts";
 import type { McpServerSpec, RemoteMcpSpec, StdioMcpSpec } from "./contracts.ts";
+import { botBox } from "./bot-box/box.ts";
 import { createLineSplitter } from "./mcp-bridge.ts";
 import { UI_EXTENSION, withUiExtension } from "./mcp-app-observer.ts";
 import { MAX_REMOTE_MCP_BYTES, McpHttpError, McpRpcError, REMOTE_MCP_STARTUP_MS, RemoteMcpClient } from "./mcp-http.ts";
-import { probeEnvironment } from "./mcp-probe.ts";
+import { probeEnvironment, type McpProbeOptions } from "./mcp-probe.ts";
 import { killCliTree, spawnCli } from "./procs.ts";
 
 export const APP_CONNECTION_IDLE_MS = 5 * 60_000;
@@ -25,8 +27,12 @@ export interface AppClient {
   close(): Promise<void>;
   readonly extensions: "ok" | "refused" | undefined;
   readonly serverInfo: Json | undefined;
+  readonly capabilities: Json | undefined;
   readonly closed: boolean;
 }
+
+/** Whose turns a command server is started like: its bot's (own folder in the box), or any bot's (no bot's folder). */
+export type AppServerAs = NonNullable<McpProbeOptions["asBot"]>;
 
 export interface AppClientHooks {
   onNotification(method: string): void;
@@ -40,9 +46,15 @@ class StdioAppClient implements AppClient {
   closed = false;
   extensions: "ok" | "refused" | undefined;
   serverInfo: Json | undefined;
+  capabilities: Json | undefined;
 
-  constructor(server: StdioMcpSpec, hooks: AppClientHooks) {
-    this.child = spawnCli(server.command, server.args, { cwd: process.cwd(), env: probeEnvironment(server), stdio: ["pipe", "pipe", "pipe"] });
+  constructor(server: StdioMcpSpec, hooks: AppClientHooks, as: AppServerAs = {}) {
+    // With the box off `box` changes nothing, and the server starts where it always did.
+    this.child = spawnCli(server.command, server.args, {
+      ...(botBox.enabled() ? (as.cwd ? { cwd: as.cwd } : {}) : { cwd: process.cwd() }),
+      env: probeEnvironment(server), stdio: ["pipe", "pipe", "pipe"],
+      box: { ...(as.id ? { botId: as.id } : {}), allowEnv: Object.keys(server.env), configured: true },
+    });
     const splitter = createLineSplitter((line) => this.onLine(line, hooks));
     this.child.stdout.on("data", (chunk: Buffer) => {
       // A connection lives for minutes; the bound is per message, not total.
@@ -126,6 +138,7 @@ class StdioAppClient implements AppClient {
       result = await this.request("initialize", params, signal);
     }
     this.serverInfo = isRecord(result) && isRecord(result.serverInfo) ? result.serverInfo : undefined;
+    this.capabilities = isRecord(result) && isRecord(result.capabilities) ? result.capabilities : undefined;
     this.write({ jsonrpc: "2.0", method: "notifications/initialized" });
   }
 
@@ -137,6 +150,7 @@ class StdioAppClient implements AppClient {
 class RemoteAppClient implements AppClient {
   private readonly client: RemoteMcpClient;
   serverInfo: Json | undefined;
+  capabilities: Json | undefined;
   closed = false;
 
   constructor(server: RemoteMcpSpec, hooks: AppClientHooks) {
@@ -151,6 +165,7 @@ class RemoteAppClient implements AppClient {
   async initialize(signal: AbortSignal, extension: boolean): Promise<void> {
     const result = await this.client.initialize("OpenMausBot", signal, extension ? { extensions: { [APP_EXTENSION_KEY]: UI_EXTENSION } } : {});
     this.serverInfo = isRecord(result) && isRecord(result.serverInfo) ? result.serverInfo : undefined;
+    this.capabilities = isRecord(result) && isRecord(result.capabilities) ? result.capabilities : undefined;
   }
 
   request(method: string, params: unknown, signal: AbortSignal): Promise<unknown> {
@@ -163,8 +178,8 @@ class RemoteAppClient implements AppClient {
   }
 }
 
-export async function openAppClient(server: McpServerSpec, hooks: AppClientHooks, extension: boolean, signal: AbortSignal): Promise<AppClient> {
-  const client = "url" in server ? new RemoteAppClient(server, hooks) : new StdioAppClient(server, hooks);
+export async function openAppClient(server: McpServerSpec, hooks: AppClientHooks, extension: boolean, signal: AbortSignal, as: AppServerAs = {}): Promise<AppClient> {
+  const client = "url" in server ? new RemoteAppClient(server, hooks) : new StdioAppClient(server, hooks, as);
   try {
     await client.initialize(signal, extension);
     return client;
@@ -190,10 +205,24 @@ export interface AppConnectionsOptions {
   now?: () => number;
   open?: typeof openAppClient;
   onTools?(name: string, server: McpServerSpec, tools: Json[], extensions: "ok" | "refused" | undefined): void;
+  /** Whose turns the named command server is started like; absent: any bot's. */
+  asBot?(name: string): AppServerAs;
 }
 
 function connectionLost(error: unknown): boolean {
   return !(error instanceof McpRpcError);
+}
+
+function withAppSignal<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(new McpHttpError("network", "aborted"));
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    void pending.then(
+      (value) => { signal.removeEventListener("abort", abort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", abort); reject(error); },
+    );
+  });
 }
 
 export class AppConnections {
@@ -203,6 +232,7 @@ export class AppConnections {
   private readonly now: () => number;
   private readonly open: typeof openAppClient;
   private readonly onTools: AppConnectionsOptions["onTools"];
+  private readonly asBot: AppConnectionsOptions["asBot"];
 
   constructor(options: AppConnectionsOptions = {}) {
     this.idleMs = options.idleMs ?? APP_CONNECTION_IDLE_MS;
@@ -210,6 +240,7 @@ export class AppConnections {
     this.now = options.now ?? Date.now;
     this.open = options.open ?? openAppClient;
     this.onTools = options.onTools;
+    this.asBot = options.asBot;
   }
 
   get size(): number { return this.slots.size; }
@@ -234,7 +265,7 @@ export class AppConnections {
             if (current) delete current.tools;
           }
         },
-      }, extension, AbortSignal.timeout(REMOTE_MCP_STARTUP_MS));
+      }, extension, AbortSignal.timeout(REMOTE_MCP_STARTUP_MS), this.asBot?.(name) ?? {});
       const created: Slot = { name, server, client: opening, used: this.now() };
       slot = created;
       this.slots.set(key, created);
@@ -257,23 +288,29 @@ export class AppConnections {
     else void slot.client.then((client) => client.close()).catch(() => {});
   }
 
+  private client(slot: Slot, signal: AbortSignal): Promise<AppClient> {
+    return withAppSignal(slot.client, signal);
+  }
+
   /** A connection that failed (not a JSON-RPC error answer) is closed, so the next request opens a new one. */
   async request(name: string, server: McpServerSpec, method: string, params: unknown, signal: AbortSignal, extension = true): Promise<unknown> {
+    if (signal.aborted) throw new McpHttpError("network", "aborted");
     const key = this.key(name, server);
     const slot = this.slot(name, server, extension);
     try {
-      const client = await slot.client;
+      const client = await this.client(slot, signal);
       if (client.closed) throw new McpHttpError("network", "the server stopped");
       return await client.request(method, params, signal);
     } catch (error) {
-      if (connectionLost(error) && this.slots.get(key) === slot) this.drop(key);
+      if (!signal.aborted && connectionLost(error) && this.slots.get(key) === slot) this.drop(key);
       throw error;
     }
   }
 
-  tools(name: string, server: McpServerSpec, signal: AbortSignal, extension = true): Promise<Json[]> {
+  async tools(name: string, server: McpServerSpec, signal: AbortSignal, extension = true): Promise<Json[]> {
+    if (signal.aborted) throw new McpHttpError("network", "aborted");
     const slot = this.slot(name, server, extension);
-    if (slot.tools && this.now() - slot.tools.at < APP_TOOLS_CACHE_MS) return slot.tools.list;
+    if (slot.tools && this.now() - slot.tools.at < APP_TOOLS_CACHE_MS) return withAppSignal(slot.tools.list, signal);
     const list = (async () => {
       const tools: Json[] = [];
       const cursors = new Set<string>();
@@ -294,6 +331,11 @@ export class AppConnections {
     slot.tools = { at: this.now(), list };
     void list.catch(() => { if (slot.tools?.list === list) delete slot.tools; });
     return list;
+  }
+
+  async capabilities(name: string, server: McpServerSpec, signal: AbortSignal, extension = true): Promise<Json | undefined> {
+    if (signal.aborted) throw new McpHttpError("network", "aborted");
+    return (await this.client(this.slot(name, server, extension), signal)).capabilities;
   }
 
   async serverInfo(name: string, server: McpServerSpec): Promise<Json | undefined> {

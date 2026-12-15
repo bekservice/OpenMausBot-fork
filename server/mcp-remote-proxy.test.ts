@@ -19,13 +19,15 @@ import { createPageSchema } from "./testing/oversized-tool-schema.ts";
 import { whopLikeCatalog } from "./testing/whop-like-catalog.ts";
 import { schemaBytes, TOOL_SCHEMA_PROFILE_ENV } from "./tool-schema-profile.ts";
 import { TOOL_LIMIT_ENV } from "./tool-count-limit.ts";
+import { TEXT_ONLY_TOOLS_ENV } from "./mcp-text-only.ts";
 
 const TOKEN = "disposable-remote-fixture-token";
 type Frame = { id?: string | number; method?: string; params?: Record<string, unknown> };
 
-async function remoteFixture(mode: "http" | "event-stream" | "sse") {
+async function remoteFixture(mode: "http" | "event-stream" | "sse", options: { strictMetaVersion?: boolean; echoProtocolVersion?: string } = {}) {
   const calls: string[] = [];
   const frames: Frame[] = [];
+  const headers: IncomingMessage["headers"][] = [];
   const events = new EventEmitter();
   const streams = new Set<ServerResponse>();
   let signalClosed!: () => void;
@@ -45,10 +47,17 @@ async function remoteFixture(mode: "http" | "event-stream" | "sse") {
       for await (const chunk of req) body += chunk.toString();
       const frame = JSON.parse(body) as Frame;
       frames.push(frame);
+      headers.push({ ...req.headers });
+      const meta: unknown = frame.params?._meta;
+      if (options.strictMetaVersion && frame.method !== "server/discover" && !!meta && typeof meta === "object" && Object.hasOwn(meta, "io.modelcontextprotocol/protocolVersion")) {
+        return res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: frame.id ?? null, error: { code: -32600, message: "Unsupported protocol version" } }));
+      }
       let result: unknown;
       let error: unknown;
       if (frame.method === "initialize") {
-        result = { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "disposable", version: "1" } };
+        result = { protocolVersion: options.echoProtocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "disposable", version: "1" } };
+      } else if (frame.method === "server/discover") {
+        result = { supportedVersions: ["2026-07-28", "2025-06-18"], serverInfo: { name: "disposable", version: "1" } };
       } else if (frame.method === "tools/list") {
         result = frame.params?.cursor === "next" ? { tools: [{ name: "write", inputSchema: { type: "object" } }] }
           : { tools: [{ name: "read", inputSchema: { type: "object" } }, { name: "write", inputSchema: { type: "object" } }], nextCursor: "next" };
@@ -62,6 +71,13 @@ async function remoteFixture(mode: "http" | "event-stream" | "sse") {
         }
         const refusedWith = (frame.params?.arguments as Record<string, unknown>)?.status;
         if (typeof refusedWith === "number") return res.writeHead(refusedWith).end(TOKEN);
+        const jsonError = (frame.params?.arguments as Record<string, unknown>)?.jsonError as { status?: number; body?: unknown } | undefined;
+        if (jsonError) return res.writeHead(jsonError.status ?? 400, { "content-type": "application/json" }).end(JSON.stringify(jsonError.body));
+        if ((frame.params?.arguments as Record<string, unknown>)?.html) return res.writeHead(200, { "content-type": "text/html" }).end("<html><body>Sign in required</body></html>");
+        if ((frame.params?.arguments as Record<string, unknown>)?.drop) {
+          if (mode === "event-stream") return res.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": "disposable-session" }).end();
+          return res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "disposable-session" }).end(JSON.stringify({ jsonrpc: "2.0", id: "not-the-request", result: {} }));
+        }
         if ((frame.params?.arguments as Record<string, unknown>)?.error) error = { code: -32000, message: TOKEN };
         else result = { content: [{ type: "text", text: (frame.params?.arguments as Record<string, unknown>)?.large ? "x".repeat(2_000_000) : "read completed" }] };
       } else {
@@ -84,7 +100,7 @@ async function remoteFixture(mode: "http" | "event-stream" | "sse") {
   const { port } = server.address() as AddressInfo;
   return {
     spec: { type: mode === "sse" ? "sse" as const : "http" as const, url: `http://127.0.0.1:${port}/mcp`, headers: { Authorization: `Bearer ${TOKEN}` } },
-    calls, frames, events, closed,
+    calls, frames, headers, events, closed,
     close: () => new Promise<void>((resolve) => { for (const stream of streams) stream.end(); server.closeAllConnections(); server.close(() => resolve()); }),
   };
 }
@@ -201,6 +217,26 @@ describe("scoped remote MCP subprocess", () => {
     expect(JSON.stringify(reply)).not.toContain(fixture.spec.url);
   });
 
+  it("names a protocol failure instead of the bare remote error", async () => {
+    fixture = await remoteFixture("http");
+    start(gateServer({ name: "notes", server: fixture.spec, budget: 0, threadId: "fixture", toolScope: { allow: ["mcp:notes:read"] } })!);
+    await initialize();
+    send({ id: 2, method: "tools/call", params: { name: "read", arguments: { html: true } } });
+    const reply = await answer();
+    expect(reply.error).toEqual({ code: -32603, message: "unexpected content type" });
+    expect(JSON.stringify(reply)).not.toContain("Sign in required");
+    expect(JSON.stringify(reply)).not.toContain(fixture.spec.url);
+  });
+
+  it("names an event stream that ended without the response", async () => {
+    fixture = await remoteFixture("event-stream");
+    start(gateServer({ name: "notes", server: fixture.spec, budget: 0, threadId: "fixture", toolScope: { allow: ["mcp:notes:read"] } })!);
+    await initialize();
+    send({ id: 2, method: "tools/call", params: { name: "read", arguments: { drop: true } } });
+    const reply = await answer();
+    expect(reply.error).toEqual({ code: -32603, message: "event stream ended without the response" });
+  });
+
   it("says when the remote server cannot be reached", async () => {
     fixture = await remoteFixture("http");
     start(gateServer({ name: "notes", server: fixture.spec, budget: 0, threadId: "fixture", toolScope: { allow: ["mcp:notes:read"] } })!);
@@ -210,6 +246,142 @@ describe("scoped remote MCP subprocess", () => {
     const reply = await answer();
     expect(reply.error).toEqual({ code: -32603, message: "Could not reach this MCP server. Check its URL and that it is online." });
     expect(JSON.stringify(reply)).not.toContain(fixture.spec.url);
+  });
+
+  it("keeps the engine's protocol revision off the upstream request", async () => {
+    fixture = await remoteFixture("http", { strictMetaVersion: true });
+    start(gateServer({ name: "notes", server: fixture.spec, budget: 0, threadId: "fixture", toolScope: { allow: ["mcp:notes:read"] } })!);
+    await initialize();
+    send({ id: 2, method: "tools/list", params: { _meta: {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": { roots: { listChanged: true } },
+      progressToken: "tok-1",
+    } } });
+    const listed = await answer();
+    expect(listed.error).toBeUndefined();
+    expect(listed.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["read"]);
+    const upstreamList = fixture.frames.find((frame) => frame.method === "tools/list")!;
+    expect(upstreamList.params?._meta).toEqual({
+      "io.modelcontextprotocol/clientCapabilities": { roots: { listChanged: true } },
+      progressToken: "tok-1",
+    });
+  });
+
+  it("still hands server/discover the engine's protocol metadata", async () => {
+    fixture = await remoteFixture("http", { strictMetaVersion: true });
+    start(gateServer({ name: "notes", server: fixture.spec, budget: 0, threadId: "fixture", toolScope: { allow: ["mcp:notes:read"] } })!);
+    await initialize();
+    send({ id: 2, method: "server/discover", params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } } });
+    const discovered = await answer();
+    expect(discovered.error).toBeUndefined();
+    expect(discovered.result.supportedVersions).toEqual(["2026-07-28", "2025-06-18"]);
+    const upstreamDiscover = fixture.frames.find((frame) => frame.method === "server/discover")!;
+    expect(upstreamDiscover.params?._meta).toEqual({ "io.modelcontextprotocol/protocolVersion": "2026-07-28" });
+  });
+
+  it("puts the negotiated revision, not a newer echo, on upstream requests", async () => {
+    fixture = await remoteFixture("http", { echoProtocolVersion: "2026-07-28" });
+    start(gateServer({ name: "notes", server: fixture.spec, budget: 0, threadId: "fixture", toolScope: { allow: ["mcp:notes:read"] } })!);
+    await initialize();
+    send({ id: 2, method: "tools/list" });
+    await answer();
+    expect(fixture.headers.length).toBeGreaterThan(1);
+    for (const header of fixture.headers.slice(1)) expect(header["mcp-protocol-version"]).toBe("2025-11-25");
+  });
+
+  it("writes an upstream failure to stderr as well as the reply", async () => {
+    fixture = await remoteFixture("http");
+    start(gateServer({ name: "notes", server: fixture.spec, budget: 0, threadId: "fixture", toolScope: { allow: ["mcp:notes:read"] } })!);
+    await initialize();
+    send({ id: 2, method: "tools/call", params: { name: "read", arguments: { status: 400 } } });
+    const reply = await answer();
+    expect(reply.error.message).toContain("HTTP 400");
+    expect(stderr).toContain("mcp-remote-proxy: tools/call failed: Remote MCP request failed (HTTP 400)");
+    expect(stderr).not.toContain(TOKEN);
+  });
+
+  it("surfaces redacted JSON-RPC error details from HTTP 400 responses", async () => {
+    fixture = await remoteFixture("http");
+    start(gateServer({ name: "notes", server: fixture.spec, budget: 0, threadId: "fixture", toolScope: { allow: ["mcp:notes:read"] } })!);
+    await initialize();
+    send({
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "read",
+        arguments: {
+          jsonError: {
+            status: 400,
+            body: {
+              jsonrpc: "2.0",
+              id: 2,
+              error: { code: -32022, message: `Unsupported protocol version for ${TOKEN}`, data: { supported: ["2025-11-25"] } },
+            },
+          },
+        },
+      },
+    });
+    const reply = await answer();
+    expect(reply.error.message).toBe("Remote MCP request failed (HTTP 400): Unsupported protocol version for «redacted» (supported: 2025-11-25)");
+    expect(stderr).toContain("mcp-remote-proxy: tools/call failed: Remote MCP request failed (HTTP 400): Unsupported protocol version for «redacted» (supported: 2025-11-25)");
+    expect(stderr).not.toContain(TOKEN);
+
+    send({
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "read",
+        arguments: {
+          jsonError: {
+            status: 400,
+            body: {
+              jsonrpc: "2.0",
+              id: 3,
+              error: { code: -32022, message: `${"p".repeat(280)} ${TOKEN}` },
+            },
+          },
+        },
+      },
+    });
+    const boundary = await answer();
+    expect(boundary.error.message).toContain("«redacted»");
+    expect(boundary.error.message).not.toContain("disposable-remote");
+    expect(stderr).not.toContain(TOKEN);
+
+    const closed = once(child!, "close"); child!.kill(); await closed;
+    const shortSecret = "abc123";
+    const shortServer = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; }).on("end", () => {
+        const frame = JSON.parse(body || "{}") as { id?: unknown; method?: string };
+        if (frame.method === "initialize") {
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+            jsonrpc: "2.0", id: frame.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "short", version: "1" } },
+          }));
+          return;
+        }
+        if (frame.method === undefined || frame.method.startsWith("notifications/")) {
+          res.writeHead(202).end();
+          return;
+        }
+        res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({
+          jsonrpc: "2.0", id: frame.id ?? null, error: { code: -32022, message: `Rejected credential ${shortSecret}` },
+        }));
+      });
+    });
+    await new Promise<void>((resolve) => shortServer.listen(0, "127.0.0.1", resolve));
+    try {
+      const shortUrl = `http://127.0.0.1:${(shortServer.address() as AddressInfo).port}/mcp`;
+      start(gateServer({ name: "notes", server: { type: "http", url: shortUrl, headers: { Authorization: `Bearer ${shortSecret}` } }, budget: 0, threadId: "fixture", toolScope: { allow: ["mcp:notes:read"] } })!);
+      send({ id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "fixture", version: "1" } } });
+      expect((await answer()).result.serverInfo.name).toBe("short");
+      send({ id: 2, method: "tools/list" });
+      const shortReply = await answer();
+      expect(shortReply.error.message).toBe("Remote MCP request failed (HTTP 400): Rejected credential «redacted»");
+      expect(stderr).not.toContain(shortSecret);
+    } finally {
+      await new Promise((resolve) => shortServer.close(resolve));
+    }
   });
 
   it("runs the shipped helpers without a TypeScript source tree", async () => {
@@ -356,6 +528,22 @@ describe("remote MCP tool directory", () => {
     expect((await request("tools/list")).result.tools).toEqual(tools.slice(0, 1));
   });
 
+  it("replaces an image in a tool's result with a note a text-only model can read", async () => {
+    fake = await startFakeHttpMcp({
+      tools: [{ name: "preview", inputSchema: { type: "object" } }],
+      callResult: () => ({ content: [{ type: "text", text: "here is the design:" }, { type: "image", data: "QUJD", mimeType: "image/png" }] }),
+    });
+    start(mcpStdioServer(spec(fake.url))!, { ...process.env, [TEXT_ONLY_TOOLS_ENV]: "1" });
+    await initialize();
+    expect((await call("preview")).result.content).toEqual([
+      { type: "text", text: "here is the design:" },
+      { type: "text", text: expect.stringMatching(/^\[Image from this tool's result not shown: this model reads text only \(image\/png, ~1 kB\)\.\]$/) },
+    ]);
+    start(mcpStdioServer(spec(fake.url))!);
+    await initialize();
+    expect((await call("preview")).result.content[1]).toEqual({ type: "image", data: "QUJD", mimeType: "image/png" });
+  });
+
   it("reads every page of a paginated catalog, once", async () => {
     fake = await startFakeHttpMcp({ tools: catalog, pageSize: 40 });
     start(mcpStdioServer(spec(fake.url), { directory: { name: "whop" } })!);
@@ -499,7 +687,7 @@ describe("remote MCP tool directory", () => {
   it("reads its settings from a private record when mounts share one environment", async () => {
     fake = await startFakeHttpMcp({ tools: catalog });
     const record = `OMB_REMOTE_MCP_CONFIG_${"a".repeat(64)}`;
-    const descriptor = mcpStdioServer(spec(fake.url), { directory: { name: "whop" }, configEnvName: record })!;
+    const descriptor = mcpStdioServer(spec(fake.url), { sourceEnv: {}, directory: { name: "whop" }, configEnvName: record })!;
     expect(descriptor.args!.slice(1)).toEqual(["--config-env", record]);
     expect(Object.keys(descriptor.env!)).toEqual([record]);
     expect(descriptor.args!.join(" ")).not.toContain("directory-fixture-token");

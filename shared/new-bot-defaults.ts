@@ -1,23 +1,27 @@
-import type { WireBot } from "./wire";
+import type { ConnectorToolGrant, WireBot } from "./wire";
+import type { PhoneApps } from "./phone-apps";
 import type { RoutineInput } from "./routines";
 import type { ToolScope } from "./tool-scope";
 
 /** Data shared by the default template and an individual creation draft. */
 export type BotDefaultsProfile = Partial<Pick<WireBot,
   "name" | "title" | "description" | "soul" | "notifications" | "avatarUrl" | "avatarCrop" |
-  "mascotBody" | "color" | "voice" | "speakReplies" | "section" | "modelSelection" |
+  "mascotBody" | "mascotFaceColor" | "mascotBodyColor" | "mascotMaterial" | "color" | "voice" | "speakReplies" | "section" | "modelSelection" |
   "cloudBackend" | "autoStartVps" | "approvalMode" | "alwaysAllow" | "chiefOfStaff" |
-  "managedSections" | "approvePeerComms" | "composio" | "browser"
+  "managedSections" | "composio" | "browser" | "voiceNotes"
 >> & {
   mascotExpression?: string | null;
   computer?: WireBot["computer"] | null;
   cwd?: string | null;
-  peers?: string[] | null;
   browserProfile?: string | null;
   mcpServers?: string[] | null;
   toolScope?: ToolScope | null;
+  connectorTools?: Record<string, ConnectorToolGrant> | null;
+  phoneApps?: PhoneApps | null;
   parkDirectMessages?: boolean;
   helperModel?: boolean;
+  /** null or absent: follows the installation's `tts.everyReply`. */
+  voiceNoteEveryReply?: boolean | null;
 };
 
 export type BotRoutineTemplate = Omit<RoutineInput, "botId" | "target" | "groupId" | "resultsThreadId">;

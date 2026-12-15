@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  ANCHORED_MENU_WIDTH,
+  MENU_MIN_WIDTH,
   SidebarPopoverMenu,
   anchoredMenuPosition,
   nextMenuIndex,
@@ -13,7 +13,7 @@ import {
 } from "./SidebarPopoverMenu";
 
 const viewport = { width: 1280, height: 800 };
-const menu = { width: ANCHORED_MENU_WIDTH, height: 300 };
+const menu = { width: 280, height: 300 };
 const wideRow = { left: 12, right: 288, top: 740, bottom: 784 };
 const avatar = { left: 14, right: 58, top: 740, bottom: 784 };
 
@@ -21,6 +21,13 @@ describe("anchoredMenuPosition", () => {
   it("opens above the trigger on its start edge, the same for a row and a lone avatar", () => {
     expect(anchoredMenuPosition(wideRow, menu, viewport)).toEqual({ left: 12, top: 740 - 6 - 300 });
     expect(anchoredMenuPosition(avatar, menu, viewport)).toEqual({ left: 14, top: 434 });
+  });
+
+  it("opens a choice at a row's end below it on its end edge, and above when it would run off the window", () => {
+    const end = { left: 700, right: 800, top: 200, bottom: 230 };
+    expect(anchoredMenuPosition(end, menu, viewport, false, "end")).toEqual({ left: 800 - 280, top: 236 });
+    expect(anchoredMenuPosition(end, menu, viewport, true, "end")).toEqual({ left: 700, top: 236 });
+    expect(anchoredMenuPosition({ ...end, top: 740, bottom: 770 }, menu, viewport, false, "end")).toEqual({ left: 520, top: 434 });
   });
 
   it("anchors to the trigger's right edge in RTL, and stays inside the window", () => {
@@ -102,19 +109,19 @@ describe("the anchored menu in a document", () => {
     host.remove();
   });
 
-  it("portals one 280px sheet to the body, with the group divider and the trailing value and chevron", async () => {
+  it("portals one sheet, at least 237px wide, to the body, with the group divider and the trailing value and chevron", async () => {
     await act(async () => trigger().click());
     const menu = sheet()!;
     expect(menu.parentElement).toBe(document.body);
     expect(menu.style.position).toBe("fixed");
-    expect(menu.style.width).toBe(`${ANCHORED_MENU_WIDTH}px`);
+    expect(menu.style.minWidth).toBe(`${MENU_MIN_WIDTH}px`);
     expect(menu.getAttribute("role")).toBe("menu");
     expect(menu.querySelectorAll('[role="separator"]')).toHaveLength(1);
     expect(menu.textContent).toContain("Pro");
     const support = [...menu.querySelectorAll('[role="menuitem"]')].find((node) => node.textContent?.includes("Help and support"))!;
     expect(support.getAttribute("aria-haspopup")).toBe("menu");
     expect(support.querySelector("svg")).not.toBeNull();
-    expect(menu.querySelector('[role="menuitem"]')!.className).toContain("text-[15px]");
+    expect(menu.querySelector('[role="menuitem"]')!.className).toContain("text-[14px]");
   });
 
   it("opens from the keyboard on the first item and walks the items", async () => {
@@ -244,6 +251,94 @@ describe("the anchored menu in a document", () => {
       expect(document.activeElement).toBe(trigger());
       expect(outer).not.toHaveBeenCalled();
       expect(onWindow).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("opens on the mouse's press", () => {
+    const press = (target: Element, pointerType = "mouse", button = 0) =>
+      act(async () => { target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerType, button })); });
+    // One Escape, as the browser sends it: the window sees it only if nothing handled it first.
+    const escape = (target: Element) => act(async () => {
+      const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      target.dispatchEvent(event);
+      if (!event.defaultPrevented) window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    });
+    const release = (target: Element, detail = 1) =>
+      act(async () => { target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail })); });
+
+    it("opens on the press, and the click that ends the same press leaves it open", async () => {
+      await press(trigger());
+      expect(sheet()).not.toBeNull();
+      await release(trigger());
+      expect(sheet()).not.toBeNull();
+      expect(trigger().getAttribute("aria-expanded")).toBe("true");
+    });
+
+    it("closes on the next press of its trigger, and that press's click does not reopen it", async () => {
+      await press(trigger());
+      await release(trigger());
+      await press(trigger());
+      expect(sheet()).toBeNull();
+      await release(trigger());
+      expect(sheet()).toBeNull();
+    });
+
+    it("leaves touch, pen and a secondary button to the tap", async () => {
+      await press(trigger(), "touch");
+      expect(sheet()).toBeNull();
+      await release(trigger());
+      expect(sheet()).not.toBeNull();
+      await release(trigger());
+      await press(trigger(), "mouse", 2);
+      expect(sheet()).toBeNull();
+    });
+
+    it("still opens from Enter or Space on the first item, after a press that was released somewhere else", async () => {
+      await press(trigger());
+      await press(document.body);
+      expect(sheet()).toBeNull();
+      await release(trigger(), 0);
+      await flush();
+      expect(document.activeElement).toBe(sheet()!.querySelector('[role="menuitem"]'));
+    });
+
+    it("closes on a press outside after a press opened it", async () => {
+      await press(trigger());
+      await release(trigger());
+      await act(async () => document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" })));
+      expect(sheet()).toBeNull();
+    });
+
+    it("hands focus back on Escape without the keyboard ring after the mouse opened it", async () => {
+      trigger().focus();
+      await press(trigger());
+      await release(trigger());
+      await escape(trigger());
+      expect(sheet()).toBeNull();
+      expect(document.activeElement).toBe(trigger());
+      expect(trigger().hasAttribute("data-quiet-focus")).toBe(true);
+      // The next key is the keyboard's: the ring is back.
+      await key(trigger(), "Tab");
+      expect(trigger().hasAttribute("data-quiet-focus")).toBe(false);
+    });
+
+    it("keeps the ring on Escape after the keyboard opened it", async () => {
+      await key(trigger(), "ArrowDown");
+      await flush();
+      await escape(sheet()!.querySelector('[role="menuitem"]')!);
+      expect(document.activeElement).toBe(trigger());
+      expect(trigger().hasAttribute("data-quiet-focus")).toBe(false);
+    });
+
+    it("keeps the ring when the mouse opened it but the arrows went into it", async () => {
+      await press(trigger());
+      await release(trigger());
+      await key(trigger(), "ArrowDown");
+      const first = sheet()!.querySelector<HTMLElement>('[role="menuitem"]')!;
+      first.focus();
+      await escape(first);
+      expect(document.activeElement).toBe(trigger());
+      expect(trigger().hasAttribute("data-quiet-focus")).toBe(false);
     });
   });
 

@@ -20,15 +20,20 @@ export function parsedBodyOf(req: IncomingMessage): unknown {
 const bodyChecks = new WeakMap<IncomingMessage, (body: unknown) => { status: number; error: string } | null>();
 
 /** Every JSON body read from this request passes `check` first: a refusal fails the read with its status, so the route
- * answers it as it answers a body it cannot read. */
+ * answers it as it answers a body it cannot read. Earlier checks run first. */
 export function onParsedBody(req: IncomingMessage, check: (body: unknown) => { status: number; error: string } | null): void {
-  bodyChecks.set(req, check);
+  const previous = bodyChecks.get(req);
+  bodyChecks.set(req, previous ? (body) => previous(body) ?? check(body) : check);
 }
 
 export function json(res: ServerResponse, status: number, body: unknown) {
   const hook = jsonHooks.get(res);
   const data = JSON.stringify(hook ? hook(body) : body);
-  const headers = { "content-type": "application/json" };
+  // API JSON is per-session data: keep it out of caches and stop a browser guessing its type. A handler that set its
+  // own value first (`private, no-store` with a Vary) keeps it: writeHead's headers would otherwise replace it.
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (!res.hasHeader?.("cache-control")) headers["cache-control"] = "no-store";
+  if (!res.hasHeader?.("x-content-type-options")) headers["x-content-type-options"] = "nosniff";
   if (sendTunnelJson(res, status, headers, data)) return;
   res.writeHead(status, headers);
   res.end(data);
@@ -64,11 +69,16 @@ export function readBody(req: IncomingMessage, limit = 1_000_000): Promise<any> 
       } catch {
         return fail(400, "invalid JSON body");
       }
-      const refused = bodyChecks.get(req)?.(body);
-      if (refused) return fail(refused.status, refused.error);
-      done = true;
-      parsedBodies.set(req, body);
-      resolve(body);
+      try {
+        const refused = bodyChecks.get(req)?.(body);
+        if (refused) return fail(refused.status, refused.error);
+        done = true;
+        parsedBodies.set(req, body);
+        resolve(body);
+      } catch (error) {
+        done = true;
+        reject(error);
+      }
     });
     req.on("error", (e) => fail(400, e instanceof Error ? e.message : String(e)));
   });

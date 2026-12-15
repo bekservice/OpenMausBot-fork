@@ -1,30 +1,36 @@
-import { useState, type ReactNode } from "react";
-import { FolderOpen, Plus } from "lucide-react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { FolderOpen, Plus, Server, Users } from "lucide-react";
 
 import { appSwitchPatch } from "@/lib/bot-app-access";
-import { skillsLibraryEnabled } from "@/lib/feature-flags";
+import { useFeature } from "@/lib/use-feature";
 import { t } from "@/lib/i18n";
-import { MEMORY_INDEX, saveMemoryDoc } from "@/lib/memory";
-import { openExternalLink } from "@/lib/app-links";
-import type { Routine } from "@/lib/routines";
+import { mcpServersForBot, mcpServersOfBot, mcpSwitch, useMcpServers } from "@/lib/mcp-servers";
+import { fetchMemoryOverview, markMemoryReviewed, MEMORY_INDEX, saveMemoryDoc, saveThreadNotes, type LendingReview } from "@/lib/memory";
 import { shortPath } from "@/lib/short-path";
-import { useStore, type Bot } from "@/state/store";
+import { isPlaceId } from "@/lib/place-chat";
+import { ApiError, type Bot } from "@/state/store";
 import { useDesktopCapabilities } from "../DesktopCapabilities";
-import { ServiceIcon } from "../PluginsPanel";
-import { RoutineEditor } from "../RoutinesPage";
+import { connectAppFromBot } from "../AppGrantPrompt";
+import { ServiceIcon } from "../ServiceIcon";
+import { failureText, refusalText } from "../FilesView";
 import { useWorkingFolder } from "../bot-settings/AccessSection";
 import { useBotEditor } from "../bot-settings/BotEditorContext";
-import { SkillReviewDialog, useManagedSkills, type ManagedSkill } from "../bot-settings/SkillsSection";
+import { OrgSkillsCard } from "../bot-settings/OrgSkillsCard";
+import { SavedWorkflowsCard } from "../skill-burger/SavedWorkflowsCard";
+import { isBurgerSource } from "../../../shared/skill-burger/saved";
+import { canUseOnAllBots, onAllBots, SkillReviewDialog, skillSwitchOn, useManagedSkills, useSkillImport, type ManagedSkill } from "../bot-settings/SkillsSection";
 import { useBotApps, type BotApp } from "../bot-settings/useBotApps";
 import type { useBotSettingsDerived } from "../bot-settings/useBotSettingsDerived";
-import { RoutineList } from "../routines/RoutineList";
-import { BrowserLogins } from "./browser-logins";
-import { useOpenComputer, WherePage } from "./ComputerTab";
+import { ThreadsPage } from "./Conversations";
+import { RoutinesPage } from "./Routines";
 import { SettingsPage } from "./SettingsPage";
-import { memoryNotes, withMemoryNote, withoutMemoryNote } from "./memory-notes";
-import type { SimplePageId } from "./page-registry";
-import { BotSwitch, buttonCls, Card, LinkRow, NoteRow, RadioRow, rowCls, SwitchRow, TextRow, TrashButton } from "./rows";
+import { MemoryText } from "./MemoryText";
+import { LendingReviewNotice } from "../bot-settings/MemorySection";
+import { useTeamMemoryEntries } from "../conversation-share/conversation-share";
+import type { SettingPopupId, SimplePageId } from "./page-registry";
+import { BotSwitch, buttonCls, Card, ItemRow, LinkRow, NoteRow, RadioRow, RowIcon, rowCls, RowText, SwitchRow, TextRow, TrashButton } from "./rows";
 import { useMemoryDoc } from "./use-memory-doc";
+import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
 
 type Derived = ReturnType<typeof useBotSettingsDerived>;
 
@@ -35,20 +41,26 @@ export interface PageContext {
 
 export const pageSurfaceCls = "flex flex-col gap-3";
 
-const SKILLS_SITE = "https://skills.sh";
-
 function errorText(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
 export function AppsPage({ bot, derived }: PageContext) {
-  const { dispatch } = useStore();
+  const dispatch = useStoreDispatch();
   const apps = useBotApps(bot);
+  const placed = isPlaceId(bot.id);
+  const { servers: allServers, error: mcpError } = useMcpServers(!placed);
   const { patch, canUseConnectedApps } = derived;
+  const servers = allServers ? mcpServersOfBot(allServers, bot.id) : [];
+  const mounted = new Set(mcpServersForBot(servers, bot.mcpServers, bot.id).map((server) => server.name));
 
   const toggle = (app: BotApp) => {
     const next = appSwitchPatch(bot, apps.connectedSlugs, app.slug, app.scope === null);
     if (Object.keys(next).length > 0) patch(next);
+  };
+  const toggleServer = (name: string) => {
+    if (bot.busy || mcpError) return;
+    patch({ mcpServers: mcpSwitch(servers, bot.mcpServers, name) });
   };
   const note = !canUseConnectedApps
     ? t("botSettings.simple.appsCannot", { name: bot.name })
@@ -79,210 +91,202 @@ export function AppsPage({ bot, derived }: PageContext) {
           </div>
         ))}
       </Card>
-      <Card>
+      {(servers.length > 0 || mcpError) && (
+        <Card label={t("connectors.tab.mcp")}>
+          {mcpError && <NoteRow>{t("botAccess.mcpRefreshError")}</NoteRow>}
+          {servers.map((server) => (
+            <div key={server.name} data-simple-mcp={server.name} className={rowCls}>
+              <RowIcon icon={Server} />
+              <RowText
+                title={<span className="block truncate">{server.name}</span>}
+                hint={!server.enabled ? t("botAccess.mcpDisabled") : server.offFor?.includes(bot.id) ? t("mcp.offFor", { bots: bot.name }) : undefined}
+              />
+              <BotSwitch
+                color={bot.color}
+                checked={mounted.has(server.name)}
+                aria-label={t("botSettings.simple.appToggle", { name: bot.name, app: server.name })}
+                disabled={!server.enabled || Boolean(bot.busy) || mcpError}
+                onClick={() => toggleServer(server.name)}
+                className="disabled:cursor-not-allowed"
+              />
+            </div>
+          ))}
+        </Card>
+      )}
+      {!placed && <Card>
         <LinkRow
           data-panel-link="add-app"
           icon={Plus}
-          onClick={() => {
-            dispatch({ type: "toggleSettings", open: false });
-            dispatch({ type: "togglePlugins", open: true, surface: "apps" });
-          }}
+          onClick={() => connectAppFromBot(dispatch, bot.id)}
         >
           {t("botPanel.apps.connectAnother")}
         </LinkRow>
-      </Card>
+      </Card>}
     </>
   );
 }
 
-export function RoutinesPage({ bot, derived }: PageContext) {
-  const { state, dispatch } = useStore();
-  const [editing, setEditing] = useState<Routine | "new" | null>(null);
-  return (
-    <>
-      <RoutineList
-        routines={derived.botRoutines}
-        runs={state.routineRuns}
-        loading={state.routinesLoadState === "loading" && derived.botRoutines.length === 0}
-        error={state.routinesLoadState === "error"}
-        onOpen={setEditing}
-        onLogs={(routine) => dispatch({ type: "showRoutines", section: "logs", botId: bot.id, routineId: routine.id })}
-        onToggle={(routine) => dispatch({ type: "updateRoutine", routineId: routine.id, patch: { enabled: !routine.enabled } })}
-      />
-      <Card>
-        <LinkRow data-panel-action="new-routine" icon={Plus} onClick={() => setEditing("new")}>{t("botPanel.routines.add")}</LinkRow>
-      </Card>
-      <p className="mx-1 text-[13px] leading-normal text-ink-secondary">{t("botPanel.routines.ask", { name: bot.name })}</p>
-      {editing && (
-        <RoutineEditor
-          key={bot.id}
-          routine={editing === "new" ? undefined : editing}
-          bots={[bot]}
-          lockedBotId={bot.id}
-          onClose={() => setEditing(null)}
-        />
-      )}
-    </>
-  );
-}
-
-/** MEMORY.md's bullets. Every write goes through the memory file route with the hash it was read at, so a note the
- * bot added meanwhile is never lost: a conflict re-reads and asks again. */
+/** The bot's memory as plain text, saved as the person types: this conversation's own notes when it keeps them, and
+ * MEMORY.md, which loads in every conversation. On a Team Cloud the notes are the person's own layer of the bot's
+ * memory, its topic files included, with the lines they saved to the team's memory. */
 export function MemoryPage({ bot }: PageContext) {
   const memory = useMemoryDoc(bot);
-  const [draft, setDraft] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const memoryOn = bot.memoryEnabled !== false;
-  const notes = memory.doc ? memoryNotes(memory.doc.text) : null;
-
-  const write = async (text: string) => {
-    if (!memory.doc || saving) return false;
-    setSaving(true);
-    setError(null);
-    try {
-      const result = await saveMemoryDoc(bot.id, MEMORY_INDEX, text, memory.doc.exists ? memory.doc.hash : undefined);
-      if (result.ok) {
-        memory.setDoc(result.doc);
-        return true;
-      }
-      await memory.reload();
-      setError(t("memory.conflict.title", { name: bot.name }));
-      return false;
-    } catch (cause) {
-      setError(errorText(cause, t("botPanel.library.memoryError")));
-      return false;
-    } finally {
-      setSaving(false);
-    }
-  };
-  const forget = (line: number) => { if (memory.doc) void write(withoutMemoryNote(memory.doc.text, line)); };
-  const add = async () => {
-    if (!memory.doc || !draft.trim()) return;
-    if (await write(withMemoryNote(memory.doc.text, draft))) setDraft("");
-  };
-
+  const teamSaved = useTeamMemoryEntries(bot.id, memory.mine && memoryOn && !bot.defaultBot?.person, memory.docs);
+  if (!memoryOn) return <Card><NoteRow>{t("botPanel.library.memoryOff", { name: bot.name })}</NoteRow></Card>;
+  if (memory.error) return <Card><NoteRow tone="warn">{t("botPanel.library.memoryError")}</NoteRow></Card>;
+  const index = memory.docs?.find((doc) => doc.path === MEMORY_INDEX);
+  if (!index) return <Card><NoteRow>{t("common.checking")}</NoteRow></Card>;
+  const thread = memory.thread;
+  const topics = memory.mine ? memory.docs!.filter((doc) => doc.path !== MEMORY_INDEX) : [];
   return (
-    <>
-      <Card>
-        {!memoryOn ? (
-          <NoteRow>{t("botPanel.library.memoryOff", { name: bot.name })}</NoteRow>
-        ) : memory.error ? (
-          <NoteRow tone="warn">{t("botPanel.library.memoryError")}</NoteRow>
-        ) : notes === null ? (
-          <NoteRow>{t("common.checking")}</NoteRow>
-        ) : notes.length === 0 ? (
-          <NoteRow>{t("botPanel.memory.empty")}</NoteRow>
-        ) : notes.map((note) => (
-          <div key={`${note.line}:${note.text}`} data-memory-note={note.line} className={rowCls}>
-            <div className="min-w-0 flex-1 text-[13px] leading-[1.45] text-ink">{note.text}</div>
-            <TrashButton label={t("botPanel.memory.forget")} disabled={saving} onClick={() => forget(note.line)} />
-          </div>
-        ))}
-        {error && <NoteRow tone="warn">{error}</NoteRow>}
-      </Card>
-      {memoryOn && (
+    <div key={`${bot.id}:${bot.threadId}`} data-panel-memory="" className="flex flex-col gap-4 px-1 pt-2">
+      {!memory.mine && <MemoryReviewNotice bot={bot} />}
+      {thread && (thread.scoped || thread.text.trim()) && (
+        <MemoryText attr="thread" label={t("memoryPage.thisThread")} doc={thread} placeholder={t("memoryPage.empty")}
+          save={(text, hash) => saveThreadNotes(bot.id, bot.threadId, text, hash)} />
+      )}
+      <MemoryText attr="everywhere" label={t("memoryPage.everywhere")} doc={index} placeholder={t("memoryPage.empty")}
+        save={(text, hash) => saveMemoryDoc(bot.id, MEMORY_INDEX, text, hash, memory.mine)} />
+      {topics.map((doc) => (
+        <MemoryText key={doc.path} attr={doc.path} label={doc.path.replace(/^memory\//, "").replace(/\.md$/, "")} doc={doc} placeholder={t("memoryPage.empty")}
+          save={(text, hash) => saveMemoryDoc(bot.id, doc.path, text, hash, true)} />
+      ))}
+      {teamSaved.entries.length > 0 && (
         <Card>
-          <TextRow
-            data-panel-form="memory-add"
-            value={draft}
-            placeholder={t("botPanel.memory.addPlaceholder", { name: bot.name })}
-            label={t("botPanel.memory.addPlaceholder", { name: bot.name })}
-            action={t("common.add")}
-            disabled={saving || memory.doc === null}
-            onChange={setDraft}
-            onSubmit={() => void add()}
-          />
+          {teamSaved.entries.map((entry) => (
+            <div key={entry.id} data-team-memory-entry={entry.id} className={rowCls}>
+              <div className="min-w-0 flex-1 text-[13px] leading-[1.45] text-ink">
+                {entry.text}
+                {entry.yours && <span className="block text-[12px] text-ink-secondary">{t("teamMemorySave.yours")}</span>}
+              </div>
+              <TrashButton label={t("botPanel.memory.forget")} onClick={() => void teamSaved.remove(entry.id)} />
+            </div>
+          ))}
         </Card>
       )}
-    </>
+    </div>
   );
+}
+
+/** On a Cloud lending this computer, a change someone else made to the bot's memory holds lent turns until the owner
+ * has looked: the one review this page keeps. */
+function MemoryReviewNotice({ bot }: { bot: Pick<Bot, "id" | "busy"> }) {
+  const [review, setReview] = useState<{ value: LendingReview; stale: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => fetchMemoryOverview(bot.id).then((overview) => {
+    setReview((current) => (overview.lendingReview ? { value: overview.lendingReview, stale: current?.stale ?? false } : null));
+  }, () => {}), [bot.id]);
+  useEffect(() => { void load(); }, [load, bot.busy]);
+  if (!review) return null;
+  const reviewed = async () => {
+    setBusy(true);
+    try {
+      await markMemoryReviewed(bot.id, review.value.token);
+      setReview(null);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        setReview({ ...review, stale: true });
+        await load();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <LendingReviewNotice changed={review.value.changed} stale={review.stale} busy={busy} onReviewed={() => void reviewed()} />;
 }
 
 export function SkillsPage({ bot }: PageContext) {
   const { request: api } = useBotEditor();
-  const { state, dispatch } = useStore();
+  const dispatch = useStoreDispatch();
   const skills = useManagedSkills(bot);
-  const [source, setSource] = useState("");
-  const [importing, setImporting] = useState(false);
-  const libraryOn = skillsLibraryEnabled(state.config);
+  const { source, setSource, importing, imported, submit, canPick } = useSkillImport(bot.id, skills, t("botPanel.skills.importFailed"));
+  // A bot of another place: its place's library and saved workflows are on its place's page; this computer's are not its.
+  // Nor are the person's other bots there, so no skill goes on or comes off all of them from here.
+  const placed = isPlaceId(bot.id);
+  const skillBurger = useFeature("skillBurger") && !placed;
+  const own = skills.skills.filter((skill) => skill.origin !== "project" && !isBurgerSource(skill.source));
+  const project = skills.skills.filter((skill) => skill.origin === "project");
 
   const remove = async (skill: ManagedSkill) => {
     if (skills.working) return;
-    if (!window.confirm(t("botPanel.skills.removeConfirm", { name: skill.name }))) return;
+    if (!window.confirm(t(skill.origin === "library" ? "skills.unassignConfirm" : skill.allBots ? "skills.allBots.removeConfirm" : "botPanel.skills.removeConfirm", { name: skill.name }))) return;
     skills.setWorking(skill.name);
     skills.setError("");
     try {
-      if (skill.origin === "library") await skills.putAssignments(skill.name, true);
-      else {
-        await api(`/api/bots/${bot.id}/skills/${encodeURIComponent(skill.name)}`, { method: "DELETE" });
-        await skills.refresh();
-      }
+      await api(`/api/bots/${bot.id}/skills/${encodeURIComponent(skill.name)}${skill.allBots ? "/all-bots" : ""}`, { method: "DELETE" });
+      await skills.refresh();
     } catch (cause) {
       skills.setError(errorText(cause, t("botPanel.skills.removeFailed")));
     } finally {
       skills.setWorking("");
     }
   };
-  const importSkill = async () => {
-    const trimmed = source.trim();
-    if (!trimmed || importing) return;
-    setImporting(true);
-    skills.setError("");
-    try {
-      await api(`/api/bots/${bot.id}/skills`, { method: "POST", body: JSON.stringify({ source: trimmed }) });
-      setSource("");
-      await skills.refresh();
-    } catch (cause) {
-      skills.setError(errorText(cause, t("botPanel.skills.importFailed")));
-    } finally {
-      setImporting(false);
-    }
-  };
   const browse = () => {
-    if (libraryOn) {
-      dispatch({ type: "toggleSettings", open: false });
-      dispatch({ type: "toggleAppSettings", open: true, section: "skills" });
-      return;
-    }
-    void openExternalLink(SKILLS_SITE);
+    dispatch({ type: "toggleSettings", open: false });
+    dispatch({ type: "showSkills", botId: bot.id });
   };
 
   return (
     <>
+      {skillBurger && <SavedWorkflowsCard botId={bot.id} threadId={bot.threadId} />}
       <Card>
         {skills.loading ? (
           <NoteRow>{t("skills.loading")}</NoteRow>
-        ) : skills.skills.length === 0 ? (
+        ) : own.length === 0 ? (
           <NoteRow>{t("botSettings.simple.noSkills")}</NoteRow>
-        ) : skills.skills.map((skill) => (
+        ) : own.map((skill) => (
           <SwitchRow
             key={skill.name}
             data-panel-row={`skill:${skill.name}`}
-            title={skill.name}
+            title={onAllBots(skill) ? <>{skill.name}<span data-panel-tag="all-bots" title={t("skills.allBots.tagHint")} className="ml-1.5 rounded bg-ink/[0.06] px-1.5 py-px align-[1px] text-[11px] font-normal text-ink-secondary">{t("skills.allBots.tag")}</span></> : skill.name}
             hint={skill.description || skill.source}
             label={t("botSettings.simple.skillToggle", { name: skill.name })}
             color={bot.color}
-            checked={skill.enabled}
+            checked={skillSwitchOn(skill)}
             disabled={Boolean(skills.working)}
             onChange={() => void skills.toggle(skill)}
-            extra={<TrashButton data-panel-action={`remove-skill:${skill.name}`} label={t("botPanel.skills.remove", { name: skill.name })} disabled={Boolean(skills.working)} onClick={() => void remove(skill)} />}
+            extra={skill.origin === "imported" || skill.origin === "native" ? undefined : <>
+              {!placed && canUseOnAllBots(skill) && (
+                <button type="button" data-panel-action={`all-bots-skill:${skill.name}`} aria-label={t("skills.allBots.useName", { name: skill.name })} title={t("skills.allBots.use")}
+                  disabled={Boolean(skills.working)} onClick={() => void skills.putOnAllBots(skill)}
+                  className="flex size-7 shrink-0 items-center justify-center rounded-lg text-ink-tertiary hover:bg-ink/[0.05] hover:text-ink disabled:cursor-not-allowed disabled:opacity-50">
+                  <Users size={15} />
+                </button>
+              )}
+              {!(placed && onAllBots(skill)) && <TrashButton data-panel-action={`remove-skill:${skill.name}`} label={t("botPanel.skills.remove", { name: skill.name })} disabled={Boolean(skills.working)} onClick={() => void remove(skill)} />}
+            </>}
           />
         ))}
+        {skills.note && <NoteRow>{skills.note}</NoteRow>}
         {skills.error && !skills.reviewing && <NoteRow tone="warn">{skills.error}</NoteRow>}
       </Card>
+      {project.length > 0 && (
+        <Card label={t("botPanel.skills.project")} anchor="project-skills">
+          {project.map((skill) => (
+            <ItemRow key={skill.name} data-panel-row={`project-skill:${skill.name}`} title={skill.name} hint={skill.description || skill.source} />
+          ))}
+        </Card>
+      )}
+      {!placed && <OrgSkillsCard bot={bot} onAdded={() => void skills.refresh()} />}
       <Card>
         <TextRow
           data-panel-form="skill-import"
           value={source}
           placeholder={t("botPanel.skills.importPlaceholder")}
           label={t("skills.import.label")}
-          action={importing ? t("skills.import.importing") : t("common.add")}
-          disabled={importing}
+          action={t(importing === "url" ? "skills.import.importing" : "common.add")}
+          disabled={Boolean(importing)}
           onChange={setSource}
-          onSubmit={() => void importSkill()}
+          onSubmit={() => void submit("url")}
         />
-        <LinkRow data-panel-link="browse-skills" onClick={browse}>{t("botPanel.skills.browse")}</LinkRow>
+        {canPick && (
+          <LinkRow data-panel-link="choose-skill-folder" icon={FolderOpen} disabled={Boolean(importing)} onClick={() => void submit("folder")}>
+            {t(importing === "folder" ? "skills.import.importing" : "templateImport.chooseFolder")}
+          </LinkRow>
+        )}
+        {imported?.map((line) => <NoteRow key={line}>{line}</NoteRow>)}
+        {!placed && <LinkRow data-panel-link="browse-skills" onClick={browse}>{t("skillsFinder.openManager")}</LinkRow>}
       </Card>
       {skills.reviewing && (
         <SkillReviewDialog
@@ -304,6 +308,23 @@ export function FolderPage({ bot }: PageContext) {
   const { draft, setDraft, error, saving, canPick, save, pick } = useWorkingFolder(bot);
   const [choosing, setChoosing] = useState(false);
   const chosen = Boolean(bot.cwd) || choosing;
+  // A Cloud bot works on the Cloud's disk, so there is no folder of this computer to pick: those are shared through Files.
+  const onCloud = useStoreSelector((state) => state.config?.cloudHome === true) && !canPick;
+  // Only My Cloud's own page in the desktop app has this; main refuses a team's Cloud.
+  const shareFolder = useStoreSelector((state) => !state.config?.team) && onCloud ? window.ogb?.home?.shareFolder : undefined;
+  const [shared, setShared] = useState<{ note: string; warn?: boolean } | null>(null);
+  const [sharing, setSharing] = useState(false);
+  const share = async () => {
+    setSharing(true);
+    try {
+      const done = await shareFolder!();
+      if (done) setShared("refusal" in done ? { note: refusalText(done.refusal), warn: true } : { note: t("botPanel.folder.shared", { folder: done.name, name: bot.name }) });
+    } catch (error) {
+      setShared({ note: failureText(error), warn: true });
+    } finally {
+      setSharing(false);
+    }
+  };
 
   const choose = () => {
     if (canPick) {
@@ -319,7 +340,7 @@ export function FolderPage({ bot }: PageContext) {
         <RadioRow
           data-panel-choice="private"
           title={t("botPanel.folder.own")}
-          hint={t("botPanel.folder.ownHint")}
+          hint={t(onCloud ? "botPanel.folder.ownHintCloud" : "botPanel.folder.ownHint")}
           checked={!chosen}
           disabled={saving}
           onClick={() => {
@@ -327,14 +348,22 @@ export function FolderPage({ bot }: PageContext) {
             if (bot.cwd) void save(null);
           }}
         />
-        <RadioRow
-          data-panel-choice="pick"
-          title={t("botPanel.folder.pick")}
-          hint={t("botPanel.folder.pickHint")}
-          checked={chosen}
-          disabled={saving}
-          onClick={() => { if (!bot.cwd) choose(); }}
-        />
+        {(!onCloud || bot.cwd) && (
+          <RadioRow
+            data-panel-choice="pick"
+            title={t("botPanel.folder.pick")}
+            hint={onCloud ? undefined : t("botPanel.folder.pickHint")}
+            checked={chosen}
+            disabled={saving}
+            onClick={() => { if (!bot.cwd) choose(); }}
+          />
+        )}
+        {shareFolder ? (
+          <LinkRow data-panel-link="share-folder" icon={FolderOpen} disabled={sharing} onClick={() => void share()}>
+            {t("botPanel.folder.share")}
+          </LinkRow>
+        ) : onCloud && <NoteRow>{t("botPanel.folder.cloudNote", { name: bot.name })}</NoteRow>}
+        {shared && <NoteRow tone={shared.warn ? "warn" : undefined}>{shared.note}</NoteRow>}
       </Card>
       {chosen && (
         <Card>
@@ -375,33 +404,28 @@ export function FolderPage({ bot }: PageContext) {
   );
 }
 
-export function BrowserPage({ bot, derived }: PageContext) {
-  const openComputer = useOpenComputer(bot);
-  return <BrowserLogins bot={bot} browserEnabled={derived.browserEnabled} onOpenBrowser={() => openComputer("browser")} />;
-}
-
-export function PageBody({ page, onOpen, editingInstructions, onEditInstructions, ...context }: PageContext & {
+export function PageBody({ page, popup = null, onPopup, addingRoutine, onAddingRoutine, ...context }: PageContext & {
   page: SimplePageId;
-  onOpen?: (page: SimplePageId) => void;
-  editingInstructions?: boolean;
-  onEditInstructions?: (open: boolean) => void;
+  popup?: SettingPopupId | null;
+  onPopup?: (popup: SettingPopupId | null) => void;
+  addingRoutine?: boolean;
+  onAddingRoutine?: (open: boolean) => void;
 }): ReactNode {
   switch (page) {
     case "settings":
-      return <SettingsPage {...context} onOpen={onOpen} editingInstructions={editingInstructions} onEditInstructions={onEditInstructions} />;
-    case "where":
-      return <WherePage {...context} />;
+      return <SettingsPage {...context} renderPage={(shown) => <PageBody page={shown} {...context} />} popup={popup} onPopup={onPopup} />;
     case "apps":
       return <AppsPage {...context} />;
     case "routines":
-      return <RoutinesPage {...context} />;
+      return <RoutinesPage {...context} adding={addingRoutine} onAdding={onAddingRoutine} />;
+    case "threads":
+      return <ThreadsPage bot={context.bot} />;
     case "memory":
       return <MemoryPage {...context} />;
     case "skills":
       return <SkillsPage {...context} />;
     case "folder":
       return <FolderPage {...context} />;
-    case "browser":
-      return <BrowserPage {...context} />;
+
   }
 }

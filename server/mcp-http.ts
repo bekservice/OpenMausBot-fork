@@ -1,6 +1,7 @@
 // This client never logs a header value.
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { BlockList, isIP } from "node:net";
 import { Readable } from "node:stream";
 
 import type { RemoteMcpSpec } from "./contracts.ts";
@@ -11,13 +12,15 @@ export class McpHttpError extends Error {
   readonly kind: McpHttpFailure;
   readonly status: number | undefined;
   readonly wwwAuthenticate: string | undefined;
+  readonly responseDetail: string | undefined;
 
-  constructor(kind: McpHttpFailure, message: string, status?: number, wwwAuthenticate?: string) {
+  constructor(kind: McpHttpFailure, message: string, status?: number, wwwAuthenticate?: string, responseDetail?: string) {
     super(message);
     this.name = "McpHttpError";
     this.kind = kind;
     this.status = status;
     this.wwwAuthenticate = wwwAuthenticate;
+    this.responseDetail = responseDetail;
   }
 }
 
@@ -35,7 +38,9 @@ export class McpRpcError extends McpHttpError {
 
 /** Whop's official server lists 425 tools in 1.2 MB of JSON (one tool ~51 KB), so a 1 MB cap refused it. */
 export const MAX_REMOTE_MCP_BYTES = 32 * 1024 * 1024;
-const PROTOCOL_VERSION = "2025-06-18";
+const PROTOCOL_VERSION = "2025-11-25";
+const ERROR_BODY_MAX_BYTES = 4_096;
+const ERROR_BODY_TIMEOUT_MS = 1_000;
 
 export const REMOTE_MCP_STARTUP_MS = 30_000;
 
@@ -73,6 +78,14 @@ export function remoteMcpSpec(value: unknown): RemoteMcpSpec | undefined {
   } catch { return; }
 }
 
+/** Two URL servers are the same when they share the address and every header, the sign-in among them. */
+export function sameRemoteServerKey(server: unknown): string | undefined {
+  const remote = remoteMcpSpec(server);
+  if (!remote) return undefined;
+  const headers = Object.entries(remote.headers).map(([name, value]) => [name.toLowerCase(), value]).sort(([a], [b]) => a! < b! ? -1 : a! > b! ? 1 : 0);
+  return JSON.stringify([new URL(remote.url).href, headers]);
+}
+
 function unwrap(message: JsonRpcMessage): unknown {
   if (message.error !== undefined) {
     const detail = isRecord(message.error) && typeof message.error.message === "string" ? message.error.message : "request failed";
@@ -80,6 +93,10 @@ function unwrap(message: JsonRpcMessage): unknown {
     throw new McpRpcError(code, detail);
   }
   return message.result;
+}
+
+function isResponse(message: JsonRpcMessage): boolean {
+  return message.method === undefined && (Object.hasOwn(message, "result") || Object.hasOwn(message, "error"));
 }
 
 function parseMessage(text: string): JsonRpcMessage | JsonRpcMessage[] | null {
@@ -109,7 +126,7 @@ function parseSseBlock(block: string): SseEvent | null {
     if (field === "event") event = value;
     else if (field === "data") data.push(value);
   }
-  return data.length ? { event, data: data.join("\n") } : null;
+  return data.length ? { event: event || "message", data: data.join("\n") } : null;
 }
 
 async function readSse(
@@ -117,34 +134,61 @@ async function readSse(
   signal: AbortSignal,
   onEvent: (event: SseEvent) => "stop" | undefined,
   maxBytes = MAX_REMOTE_MCP_BYTES,
+  options: {
+    /** One POST's reply may end without a closing blank line. */
+    lastEventAtEnd?: boolean;
+    /** Bound each normalized UTF-8 event, including its blank line, on a shared connection. */
+    perEventLimit?: boolean;
+  } = {},
 ): Promise<void> {
   const reader = response.body?.getReader();
   if (!reader) throw new McpHttpError("protocol", "empty event stream");
   const decoder = new TextDecoder();
   let buffer = "";
+  let afterCr = false;
   let bytes = 0;
   const onAbort = () => void reader.cancel().catch(() => {});
   signal.addEventListener("abort", onAbort, { once: true });
   try {
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) return;
-      bytes += value.byteLength;
-      if (bytes > maxBytes) throw new McpHttpError("protocol", "event stream too large");
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
+      if (done) {
+        const last = options.lastEventAtEnd ? parseSseBlock(buffer + decoder.decode()) : null;
+        if (last) onEvent(last);
+        return;
+      }
+      if (!options.perEventLimit) {
+        bytes += value.byteLength;
+        if (bytes > maxBytes) throw new McpHttpError("protocol", "event stream too large");
+      }
+      const chunk = decoder.decode(value, { stream: true });
+      if (chunk) {
+        const start = afterCr && chunk.startsWith("\n") ? 1 : 0;
+        afterCr = chunk.endsWith("\r");
+        const normalized = chunk.slice(start).replace(/\r\n?/g, "\n");
+        buffer += normalized;
+        if (options.perEventLimit) bytes += Buffer.byteLength(normalized);
+      }
       let separator: number;
       while ((separator = buffer.indexOf("\n\n")) !== -1) {
         const block = buffer.slice(0, separator);
         buffer = buffer.slice(separator + 2);
+        if (options.perEventLimit) {
+          const eventBytes = Buffer.byteLength(block) + 2;
+          if (eventBytes > maxBytes) throw new McpHttpError("protocol", "event stream too large");
+          bytes -= eventBytes;
+        }
         const event = parseSseBlock(block);
         if (event && onEvent(event) === "stop") {
-          await reader.cancel().catch(() => {});
           return;
         }
       }
+      if (options.perEventLimit && bytes > maxBytes) throw new McpHttpError("protocol", "event stream too large");
     }
   } finally {
     signal.removeEventListener("abort", onAbort);
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }
 
@@ -154,20 +198,103 @@ async function readBounded(response: Response, maxBytes = MAX_REMOTE_MCP_BYTES):
   const decoder = new TextDecoder();
   let text = "";
   let bytes = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) return text + decoder.decode();
-    bytes += value.byteLength;
-    if (bytes > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new McpHttpError("protocol", "response too large");
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > maxBytes) throw new McpHttpError("protocol", "response too large");
+      text += decoder.decode(value, { stream: true });
     }
-    text += decoder.decode(value, { stream: true });
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }
 
 function drain(response: Response): void {
   void response.body?.cancel().catch(() => {});
+}
+
+function extractJsonErrorDetail(parsed: unknown): string | undefined {
+  if (!isRecord(parsed)) return undefined;
+  let detail: string | undefined;
+  if (isRecord(parsed.error) && typeof parsed.error.message === "string" && parsed.error.message.trim()) {
+    const base = parsed.error.message.trim();
+    const rawSupported = isRecord(parsed.error.data) && Array.isArray(parsed.error.data.supported)
+      ? parsed.error.data.supported.filter((v): v is string => typeof v === "string" && v.trim().length > 0 && v.length <= 40).slice(0, 8)
+      : [];
+    detail = rawSupported.length ? `${base} (supported: ${rawSupported.map((v) => v.trim()).join(", ")})` : base;
+  } else if (typeof parsed.error_description === "string" && parsed.error_description.trim()) {
+    detail = parsed.error_description.trim();
+  } else if (typeof parsed.error === "string" && parsed.error.trim()) {
+    detail = parsed.error.trim();
+  } else if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+    detail = parsed.detail.trim();
+  } else if (typeof parsed.message === "string" && parsed.message.trim()) {
+    detail = parsed.message.trim();
+  }
+  if (!detail) return undefined;
+  return detail;
+}
+
+async function readHttpErrorDetail(response: Response, signal?: AbortSignal): Promise<string | undefined> {
+  const mime = (response.headers.get("content-type") ?? "").split(";", 1)[0]!.trim().toLowerCase();
+  if (mime !== "application/json" && mime !== "application/problem+json" && !mime.endsWith("+json")) {
+    drain(response);
+    return undefined;
+  }
+  if (signal?.aborted) {
+    drain(response);
+    return undefined;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  let settled = false;
+  let timedOut = false;
+  let wakeAbort: (() => void) | undefined;
+  const aborted = new Promise<null>((resolve) => {
+    const trigger = () => {
+      if (settled) return;
+      timedOut = true;
+      void reader.cancel().catch(() => {});
+      resolve(null);
+    };
+    wakeAbort = trigger;
+    if (signal?.aborted) trigger();
+  });
+  const timer = setTimeout(() => wakeAbort?.(), ERROR_BODY_TIMEOUT_MS);
+  if (wakeAbort) signal?.addEventListener("abort", wakeAbort, { once: true });
+  try {
+    for (;;) {
+      const next = await Promise.race([reader.read(), aborted]);
+      if (!next || timedOut) return undefined;
+      const { value, done } = next;
+      if (done) {
+        text += decoder.decode();
+        break;
+      }
+      bytes += value.byteLength;
+      if (bytes > ERROR_BODY_MAX_BYTES) return undefined;
+      text += decoder.decode(value, { stream: true });
+    }
+    try {
+      return extractJsonErrorDetail(JSON.parse(text));
+    } catch {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  } finally {
+    settled = true;
+    clearTimeout(timer);
+    if (wakeAbort) signal?.removeEventListener("abort", wakeAbort);
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 export class RemoteMcpClient {
@@ -181,6 +308,7 @@ export class RemoteMcpClient {
   private closed = false;
   private readonly pending = new Map<number, Pending>();
   private sseEndpoint: Promise<string> | null = null;
+  private sseFailure: Error | undefined;
   private readonly sseAbort = new AbortController();
 
   constructor(target: RemoteMcpSpec, options: { fetch?: typeof fetch; maxBytes?: number; onNotification?: (message: JsonRpcMessage) => void } = {}) {
@@ -210,7 +338,10 @@ export class RemoteMcpClient {
     } else {
       result = await this.request("initialize", params, signal);
     }
-    if (isRecord(result) && typeof result.protocolVersion === "string") this.protocolVersion = result.protocolVersion;
+    // The session speaks the offered revision only: a server echoing a newer one must not put it on the wire.
+    if (isRecord(result) && typeof result.protocolVersion === "string" && /^\d{4}-\d{2}-\d{2}$/.test(result.protocolVersion)) {
+      this.protocolVersion = result.protocolVersion <= PROTOCOL_VERSION ? result.protocolVersion : PROTOCOL_VERSION;
+    }
     await this.notify("notifications/initialized", undefined, signal);
     return result;
   }
@@ -223,7 +354,7 @@ export class RemoteMcpClient {
     const onAbort = () => {
       void this.notify("notifications/cancelled", { requestId: id, reason: "Request cancelled" }, AbortSignal.timeout(2_000)).catch(() => {});
     };
-    signal.addEventListener("abort", onAbort, { once: true });
+    if (method !== "initialize") signal.addEventListener("abort", onAbort, { once: true });
     const reply = this.target.type === "sse" ? this.sseRequest(id, frame, signal) : this.streamableRequest(id, frame, signal);
     return reply.finally(() => signal.removeEventListener("abort", onAbort));
   }
@@ -277,8 +408,8 @@ export class RemoteMcpClient {
       throw new McpHttpError("network", "request failed");
     }
     if (!response.ok) {
-      drain(response);
-      throw new McpHttpError("status", `HTTP ${response.status}`, response.status, response.headers.get("www-authenticate") ?? undefined);
+      const detail = await readHttpErrorDetail(response, signal);
+      throw new McpHttpError("status", `HTTP ${response.status}`, response.status, response.headers.get("www-authenticate") ?? undefined, detail);
     }
     const session = response.headers.get("mcp-session-id");
     if (session) this.sessionId = session;
@@ -291,7 +422,7 @@ export class RemoteMcpClient {
     if (type.startsWith("application/json")) {
       const parsed = parseMessage(await readBounded(response, this.maxBytes));
       this.deliverNotifications(parsed);
-      const message = (Array.isArray(parsed) ? parsed : parsed ? [parsed] : []).find((entry) => entry.id === id);
+      const message = (Array.isArray(parsed) ? parsed : parsed ? [parsed] : []).find((entry) => entry.id === id && isResponse(entry));
       if (!message) throw new McpHttpError("protocol", "response did not answer the request");
       return unwrap(message);
     }
@@ -301,11 +432,11 @@ export class RemoteMcpClient {
         if (event.event !== "message") return undefined;
         const parsed = parseMessage(event.data);
         this.deliverNotifications(parsed);
-        const message = (Array.isArray(parsed) ? parsed : parsed ? [parsed] : []).find((entry) => entry.id === id);
+        const message = (Array.isArray(parsed) ? parsed : parsed ? [parsed] : []).find((entry) => entry.id === id && isResponse(entry));
         if (!message) return undefined;
         found = message;
         return "stop";
-      }, this.maxBytes);
+      }, this.maxBytes, { lastEventAtEnd: true });
       if (signal.aborted) throw new McpHttpError("network", "aborted");
       if (!found) throw new McpHttpError("protocol", "event stream ended without the response");
       return unwrap(found);
@@ -319,6 +450,7 @@ export class RemoteMcpClient {
     this.sseEndpoint = new Promise<string>((resolveEndpoint, rejectEndpoint) => {
       let settled = false;
       const fail = (error: Error) => {
+        this.sseFailure = error;
         if (!settled) {
           settled = true;
           rejectEndpoint(error);
@@ -329,19 +461,28 @@ export class RemoteMcpClient {
       const headers = this.headers();
       headers.set("accept", "text/event-stream");
       // The caller's signal covers only the opening: later requests are answered on this stream.
-      const opening = AbortSignal.any([signal, this.sseAbort.signal]);
-      this.fetchImpl(this.target.url, { method: "GET", headers, signal: opening })
+      const opening = new AbortController();
+      const abortOpening = () => opening.abort(signal.reason);
+      signal.addEventListener("abort", abortOpening, { once: true });
+      if (signal.aborted) abortOpening();
+      const streamSignal = AbortSignal.any([opening.signal, this.sseAbort.signal]);
+      this.fetchImpl(this.target.url, { method: "GET", headers, signal: streamSignal })
         .then(async (response) => {
           if (!response.ok) {
-            drain(response);
-            throw new McpHttpError("status", `HTTP ${response.status}`, response.status, response.headers.get("www-authenticate") ?? undefined);
+            const detail = await readHttpErrorDetail(response, streamSignal);
+            throw new McpHttpError("status", `HTTP ${response.status}`, response.status, response.headers.get("www-authenticate") ?? undefined, detail);
           }
           await readSse(response, this.sseAbort.signal, (event) => {
             if (event.event === "endpoint") {
               if (!settled) {
                 settled = true;
                 try {
-                  resolveEndpoint(new URL(event.data, this.target.url).toString());
+                  const endpoint = new URL(event.data, this.target.url);
+                  // Security: every POST to it carries this server's configured headers, so an endpoint on another origin
+                  // would hand them to whoever the server names - a loopback port, a private address, another host.
+                  if (endpoint.origin !== new URL(this.target.url).origin) throw new Error("another origin");
+                  resolveEndpoint(endpoint.toString());
+                  signal.removeEventListener("abort", abortOpening);
                 } catch {
                   rejectEndpoint(new McpHttpError("protocol", "invalid endpoint event"));
                 }
@@ -352,6 +493,7 @@ export class RemoteMcpClient {
             const parsed = parseMessage(event.data);
             this.deliverNotifications(parsed);
             for (const message of Array.isArray(parsed) ? parsed : parsed ? [parsed] : []) {
+              if (!isResponse(message)) continue;
               const entry = typeof message.id === "number" ? this.pending.get(message.id) : undefined;
               if (!entry) continue;
               this.pending.delete(message.id as number);
@@ -362,18 +504,20 @@ export class RemoteMcpClient {
               }
             }
             return undefined;
-          }, this.maxBytes);
+          }, this.maxBytes, { perEventLimit: true });
           fail(new McpHttpError("network", "event stream ended"));
         })
         .catch((error: unknown) => {
           fail(error instanceof McpHttpError ? error : new McpHttpError("network", "event stream failed"));
-        });
+        })
+        .finally(() => signal.removeEventListener("abort", abortOpening));
     });
     return this.sseEndpoint;
   }
 
   private async ssePost(frame: unknown, signal: AbortSignal): Promise<void> {
     const endpoint = await this.openSseStream(signal);
+    if (this.sseFailure) throw this.sseFailure;
     const response = await this.post(endpoint, frame, signal);
     drain(response);
   }
@@ -431,7 +575,7 @@ function isLoopback(host: string): boolean {
   return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
 }
 
-/** NO_PROXY by curl's rules: a name matches itself and subdomains, a leading dot or `*.` is ignored, `*` matches all, a port must match. */
+/** NO_PROXY by curl's rules: names match themselves and subdomains, IP literals match same-family CIDR entries, `*` matches all, and a port must match. */
 export function bypassesProxy(target: URL, noProxy: string): boolean {
   const host = target.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (isLoopback(host)) return true;
@@ -440,6 +584,18 @@ export function bypassesProxy(target: URL, noProxy: string): boolean {
     const entry = raw.trim().toLowerCase();
     if (!entry) continue;
     if (entry === "*") return true;
+    const cidr = /^([^/%]+)\/(\d+)$/.exec(entry);
+    if (cidr) {
+      const family = isIP(cidr[1]);
+      const prefix = Number(cidr[2]);
+      if (family && isIP(host) === family && prefix <= (family === 4 ? 32 : 128)) {
+        const type = family === 4 ? "ipv4" : "ipv6";
+        const subnet = new BlockList();
+        subnet.addSubnet(cidr[1], prefix, type);
+        if (subnet.check(host, type)) return true;
+      }
+      continue;
+    }
     const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(entry);
     const hostPort = !bracketed && entry.split(":").length === 2 ? entry.split(":") : undefined;
     const name = (bracketed?.[1] ?? hostPort?.[0] ?? entry).replace(/^\*?\./, "");
@@ -449,6 +605,8 @@ export function bypassesProxy(target: URL, noProxy: string): boolean {
   }
   return false;
 }
+
+const decoded = (value: string): string => { try { return decodeURIComponent(value); } catch { return value; } };
 
 export function plainHttpProxyFetch(env: Record<string, string | undefined>, fallback: typeof fetch = fetch): typeof fetch | undefined {
   const configured = env.http_proxy || env.HTTP_PROXY;
@@ -460,7 +618,7 @@ export function plainHttpProxyFetch(env: Record<string, string | undefined>, fal
   } catch { return undefined; }
   const noProxy = [env.no_proxy, env.NO_PROXY].filter(Boolean).join(",");
   const authorization = proxy.username
-    ? `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString("base64")}`
+    ? `Basic ${Buffer.from(`${decoded(proxy.username)}:${decoded(proxy.password)}`).toString("base64")}`
     : undefined;
   const proxied = (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
     const target = new URL(input instanceof Request ? input.url : String(input));

@@ -85,7 +85,7 @@ await import(${JSON.stringify(pathToFileURL(join(SERVER_DIR, "testing", "fake-cl
 `, { mode: 0o755 });
   chmodSync(cli, 0o755);
   writeFileSync(join(dataDir, "config.json"), JSON.stringify({ instances: {
-    ...Object.fromEntries(["codex", "cursor", "openaiCompat", "qwen", "hermes", "pi", "grok"].map((id) => [id, { driver: "not-a-real-driver" }])),
+    ...Object.fromEntries(["codex", "cursor", "githubCopilot", "openaiCompat", "qwen", "hermes", "pi", "grok"].map((id) => [id, { driver: "not-a-real-driver" }])),
     claude: { driver: "claudeAgent", displayName: "Claude", config: { cli } },
   } }));
   const port = await freePortBlock([0, 1]);
@@ -94,6 +94,7 @@ await import(${JSON.stringify(pathToFileURL(join(SERVER_DIR, "testing", "fake-cl
   const child = spawn(process.execPath, ["--import", offlinePrelude, join(SERVER_DIR, "index.ts")], {
     cwd: join(SERVER_DIR, ".."),
     env: {
+      ...(process.env.NODE_COMPILE_CACHE ? { NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE } : {}),
       PATH: process.env.PATH, HOME: home, USERPROFILE: home, OMB_DATA_DIR: dataDir, OMB_PORT: String(port), OMB_WEBHOOK_PORT: String(port + 1),
       OMB_CLOUD_ROLE: "home", OMB_CLOUD_MACHINE_ID: "3f9c2a4e-8b1d-4c6e-9a7f-2d5e8c1b0a93", OMB_CLOUD_ADMIN_URL: "https://cloud.example.test",
       OMB_CLOUD_BOOTSTRAP_SECRET: secret, OMB_PUBLIC_URL: `https://${HOST}`, OMB_AGENT_BROWSER_PATH: agentBrowser, ...env,
@@ -392,7 +393,7 @@ lines.on("close", () => process.exit(0));
     call = await ownersTurn(c, bot, "Check my order in my Chrome.");
     const notLent = await call("agent_browser_get_title");
     expect(notLent.isError).toBe(true);
-    expect(said(notLent)).toContain("turn on Your Chrome");
+    expect(said(notLent)).toContain("which lends its Chrome by itself");
     expect(fake.seen).toEqual([]);
 
     await connector.saveCloud(env, { folders: [], screen: false, chrome: true });
@@ -424,7 +425,7 @@ lines.on("close", () => process.exit(0));
     expect(fake.live.size, "the owner's turn left its connection to Chrome open").toBe(1);
     const refused = await theirCall("agent_browser_get_title");
     expect(refused.isError).toBe(true);
-    expect(said(refused)).toBe(SOMEONE_ELSE);
+    expect(said(refused)).toContain(SOMEONE_ELSE);
     // Its claim on the browser dropped that connection, and nothing new reached Chrome.
     await until(() => fake.live.size === 0, "the held connection to drop");
     expect(fake.seen).toHaveLength(1);
@@ -465,7 +466,7 @@ lines.on("close", () => process.exit(0));
     expect(await doorAnswer(doorUrl())).toBe("HTTP/1.1 503 Service Unavailable");
     const off = await call("agent_browser_get_title");
     expect(off.isError).toBe(true);
-    expect(said(off)).toContain("turn on Your Chrome");
+    expect(said(off)).toContain("which lends its Chrome by itself");
     expect(fake.seen).toHaveLength(seen);
     expect(fake.live.size).toBe(0);
   }, hostTimeout(60_000));
@@ -557,7 +558,7 @@ describe.skipIf(!full)("My Chrome on My Cloud, with the real agent-browser and a
     }, bot.id, theirs);
     const refused = await theirCall("agent_browser_open", { url: `${pageUrl}?theirs` });
     expect(refused.isError).toBe(true);
-    expect(said(refused)).toBe(SOMEONE_ELSE);
+    expect(said(refused)).toContain(SOMEONE_ELSE);
     expect(await openPages()).not.toContain(`${pageUrl}?theirs`);
 
     await endTurn(c, bot.id, theirs);

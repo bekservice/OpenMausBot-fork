@@ -16,7 +16,10 @@ import {
   type RoutineToolDefinitionInput,
 } from "./routine-requests.ts";
 import { RoutineManager, type RoutineInput } from "./routines.ts";
+import { routineRequestCardDataSchema } from "./routine-request-schemas.ts";
 import type { JsonValue } from "./schema.ts";
+import "./server-line-packs.ts";
+import { setConversationLanguage } from "./server-lines.ts";
 import { directApply, type DirectApplyCheck } from "./direct-apply.ts";
 
 class MemoryStore implements RoutineRequestStore {
@@ -52,6 +55,7 @@ class MemoryStore implements RoutineRequestStore {
 
 const tempDirs: string[] = [];
 afterEach(() => {
+  setConversationLanguage(() => undefined);
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -112,6 +116,20 @@ function cardFingerprint(card: RoutineRequestOptionCard, messageId: string): str
 }
 
 describe("RoutineRequestService", () => {
+  it("refuses instruction replacement after redaction without saving a card or changing other fields", async () => {
+    const { routines, service, store } = harness();
+    const prompt = "Review the queue.\n".repeat(180) + "Use sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789.";
+    const saved = routines.create({ name: "Private instructions", prompt, botId: "bot-a", target: "bot", runOn: "maus", enabled: false,
+      durationMinutes: 30, schedule: { type: "interval", everyMinutes: 60, anchorAt: Date.now() + 3_600_000 } });
+    const submit = (changes: unknown) => service.submit({ botId: "bot-a", threadId: "thread-a", proposal: { action: "update", routineId: saved.id, changes } });
+    const before = structuredClone(routines.listRoutines());
+    await expect(submit({ name: "Must not apply", instructions: "Only the visible text." })).rejects.toMatchObject({ status: 409 });
+    expect(routines.listRoutines()).toEqual(before);
+    expect(store.messagesFor("thread-a")).toHaveLength(0);
+    await submit({ name: "Safe rename" });
+    expect(routines.listRoutines()[0]).toMatchObject({ name: "Safe rename", prompt });
+  });
+
   describe("duplicate creation", () => {
     const existingInput: RoutineInput = {
       botId: "bot-a", name: "Already scheduled", prompt: "Summarize the overnight support queue.",
@@ -143,7 +161,7 @@ describe("RoutineRequestService", () => {
 
     it.each<Partial<RoutineInput>>([
       { enabled: false }, { botId: "bot-b" }, { target: "room-goal", groupId: "room-a" },
-      { runOn: "cloud" }, { continuity: true }, { timeoutMinutes: 10 }, { durationMinutes: 60 }, { overlap: "queue" },
+      { runOn: "cloud" }, { continuity: true }, { sameConversation: false }, { timeoutMinutes: 10 }, { durationMinutes: 60 }, { overlap: "queue" },
       { runOnStartup: true },
       { schedule: { type: "daily", time: "10:00", weekdays: [1, 3] } },
       { attachments: [{ id: "context", name: "Context", path: "/fixture/context.txt", kind: "file", size: 20 }] },
@@ -286,6 +304,14 @@ describe("RoutineRequestService", () => {
     expect(store.messagesFor("thread-a")[0]?.card).toMatchObject({ dismissed: true, options: [] });
   });
 
+  it("writes a cron schedule in the conversation person's language", async () => {
+    setConversationLanguage((threadId) => threadId === "thread-a" ? "pt-br" : undefined);
+    const { service, store } = harness();
+    const schedule = { type: "cron" as const, expression: "0 9 * * 6#L", timeZone: "UTC" };
+    await service.propose({ botId: "bot-a", threadId: "thread-a", proposal: createProposal({ schedule }) });
+    expect(store.messagesFor("thread-a")[0]!.card?.subtitle).toContain("Schedule: Todo mês no último sábado às 09:00 UTC · Cron: 0 9 * * 6#L");
+  });
+
   it("keeps a monthly cron rule and its own timezone through confirmation, update, pause and resume", async () => {
     const { service, store, routines, clock } = harness(Date.parse("2026-08-28T10:00:00Z"));
     const schedule = { type: "cron" as const, expression: "0 9 1 * *", timeZone: "America/New_York" };
@@ -385,20 +411,47 @@ describe("RoutineRequestService", () => {
     expect(JSON.stringify(card)).toContain("redacted");
   });
 
+  it("carries same_conversation from the proposal through the card to the created routine", async () => {
+    const { service, store, routines } = harness();
+    const proposed = await service.propose({ botId: "bot-a", threadId: "thread-a", proposal: createProposal({ sameConversation: true }) });
+    expect(proposed.detail).toContain("Continuity: Each run continues the previous run's conversation");
+    expect(proposed.detail).toContain("each run continues the previous run's conversation.");
+    expect(store.messagesFor("thread-a")[0]!.card!.routineRequest?.operation).toMatchObject({ action: "create", routine: { sameConversation: true } });
+    expect(service.resolve({ botId: "bot-a", threadId: "thread-a", requestId: proposed.requestId, behavior: "allow" }).state).toBe("applied");
+    expect(routines.listRoutines().find((routine) => routine.name === "Morning brief")?.sameConversation).toBe(true);
+  });
+
+  it("keeps one conversation when a repeating routine's proposal leaves it out, and not for a one-time routine or when asked off", async () => {
+    const { service, store, routines, clock } = harness();
+    const confirm = async (threadId: string, proposal: RoutineProposalInput) => {
+      const proposed = await service.propose({ botId: "bot-a", threadId, proposal });
+      expect(service.resolve({ botId: "bot-a", threadId, requestId: proposed.requestId, behavior: "allow" }).state).toBe("applied");
+      return { detail: proposed.detail, card: store.messagesFor(threadId)[0]!.card!.routineRequest?.operation };
+    };
+    const repeating = await confirm("thread-a", createProposal({ name: "Repeating" }));
+    expect(repeating.detail).toContain("Continuity: Each run continues the previous run's conversation");
+    expect(repeating.card).toMatchObject({ routine: { sameConversation: true } });
+    const once = await confirm("thread-b", createProposal({ name: "Once", schedule: { type: "once", at: new Date(clock.now + 60_000).toISOString() } }));
+    expect(once.card).not.toHaveProperty("routine.sameConversation");
+    await confirm("thread-c", createProposal({ name: "Off", sameConversation: false }));
+    expect(Object.fromEntries(routines.listRoutines().map((routine) => [routine.name, routine.sameConversation])))
+      .toEqual({ Repeating: true, Once: undefined, Off: undefined });
+  });
+
   it("carries continuity from the proposal through the card to the created routine", async () => {
     const { service, store, routines } = harness();
 
     const plain = await service.propose({
       botId: "bot-a",
       threadId: "thread-plain",
-      proposal: createProposal(),
+      proposal: createProposal({ sameConversation: false }),
     });
     expect(plain.detail).toContain("Continuity: Each run starts fresh");
 
     const proposed = await service.propose({
       botId: "bot-a",
       threadId: "thread-a",
-      proposal: createProposal({ continuity: true }),
+      proposal: createProposal({ continuity: true, sameConversation: false }),
     });
     expect(proposed.detail).toContain("Continuity: Carries the previous run's report into the next run");
 
@@ -470,6 +523,7 @@ describe("RoutineRequestService", () => {
     const reordered: typeof original = {
       operation: {
         routine: {
+          ...(routine.sameConversation ? { sameConversation: routine.sameConversation } : {}),
           durationMinutes: routine.durationMinutes,
           schedule: routine.schedule.type === "once"
             ? { at: routine.schedule.at, type: "once" }
@@ -528,7 +582,7 @@ describe("RoutineRequestService", () => {
     await service.propose({
       botId: "bot-a",
       threadId: "thread-a",
-      proposal: createProposal({ schedule: { type: "interval", everyMinutes: 5 } }),
+      proposal: createProposal({ sameConversation: false, schedule: { type: "interval", everyMinutes: 5 } }),
     });
     const card = store.messagesFor("thread-a")[0]!.card!;
 
@@ -542,7 +596,7 @@ describe("RoutineRequestService", () => {
     await service.propose({
       botId: "bot-a",
       threadId: "thread-a",
-      proposal: createProposal({
+      proposal: createProposal({ sameConversation: false,
         schedule: {
           type: "weekly",
           time: "09:00",
@@ -562,7 +616,7 @@ describe("RoutineRequestService", () => {
     await service.propose({
       botId: "bot-a",
       threadId: "thread-a",
-      proposal: createProposal({
+      proposal: createProposal({ sameConversation: false,
         schedule: {
           type: "weekly",
           time: "09:00",
@@ -593,7 +647,7 @@ describe("RoutineRequestService", () => {
     const created = await service.propose({
       botId: "bot-a",
       threadId: "thread-a",
-      proposal: createProposal({ schedule: { type: "interval", everyMinutes: 5 } }),
+      proposal: createProposal({ sameConversation: false, schedule: { type: "interval", everyMinutes: 5 } }),
     });
     expect(service.resolve({
       botId: "bot-a",
@@ -686,7 +740,7 @@ describe("RoutineRequestService", () => {
         threadId: "thread-a",
         proposal: createProposal({ timeoutMinutes: 4 }),
       }),
-    ).rejects.toThrow("timeoutMinutes must be a whole number from 5 to 240");
+    ).rejects.toThrow("timeoutMinutes must be a whole number from 5 to 1440");
     await expect(
       service.propose({
         botId: "bot-a",
@@ -756,7 +810,7 @@ describe("RoutineRequestService", () => {
     expect(proposed.summary).toContain("Monday, Friday");
     expect(proposed.summary).toContain("during 9:00–17:00 India time");
     expect(proposed.summary).toContain("Sep 30, 2026");
-    expect(proposed.summary).toContain("no run limit");
+    expect(proposed.summary).toContain("default run limit (3 hours of work)");
     expect(store.messagesFor("thread-a")[0]?.card?.routineRequest?.operation).toMatchObject({
       action: "create",
       routine: {
@@ -1897,6 +1951,12 @@ describe("consequenceLine", () => {
     );
     expect(consequenceLine({ type: "once", at: 0 })).toBe("Will run once; that run starts a fresh session.");
   });
+
+  it("says a one-time run continues the conversation when it keeps one", () => {
+    expect(consequenceLine({ type: "once", at: 0 }, false, true)).toBe(
+      "Will run once; each run continues the previous run's conversation.",
+    );
+  });
 });
 
 describe("a bot's own routine changes", () => {
@@ -1992,6 +2052,109 @@ describe("a bot's own routine changes", () => {
     const deleted = await submit({ action: "delete", routineId: marked });
     expect(undo(service, deleted.requestId)).toMatchObject({ state: "undone", action: "delete" });
     expect(routines.listRoutines().find((routine) => routine.prompt === "Start with the app.")?.runOnStartup).toBe(true);
+  });
+
+  it("keeps the person's push line through a bot's update and an undone delete, and no bot can write it", async () => {
+    const { service, routines } = own();
+    const submit = (proposal: RoutineProposalInput) => service.submit({ botId: "bot-a", threadId: "ask-thread", proposal });
+    const routineId = (await submit(createProposal())).result!.resultId;
+    routines.update(routineId, { pushLine: "Morning brief is ready" });
+    const renamed = await submit({ action: "update", routineId, changes: { name: "Renamed" } });
+    expect(routines.listRoutines()[0]).toMatchObject({ name: "Renamed", pushLine: "Morning brief is ready" });
+    undo(service, renamed.requestId);
+    expect(routines.listRoutines()[0]?.pushLine).toBe("Morning brief is ready");
+    const deleted = await submit({ action: "delete", routineId });
+    expect(routines.listRoutines()).toEqual([]);
+    expect(undo(service, deleted.requestId)).toMatchObject({ state: "undone", action: "delete" });
+    expect(routines.listRoutines()[0]?.pushLine).toBe("Morning brief is ready");
+    const sneaked = { action: "update", routineId: routines.listRoutines()[0]!.id, changes: { name: "Again", pushLine: "Bot words" } } as RoutineProposalInput;
+    await submit(sneaked).catch(() => undefined);
+    expect(routines.listRoutines()[0]?.pushLine).toBe("Morning brief is ready");
+  });
+
+  it("can undo an update of a routine whose push line looks like a secret, and keeps the line", async () => {
+    const { service, routines } = own();
+    const submit = (proposal: RoutineProposalInput) => service.submit({ botId: "bot-a", threadId: "ask-thread", proposal });
+    const routineId = (await submit(createProposal())).result!.resultId;
+    const { name } = routines.listRoutines()[0]!;
+    const pushLine = "Key sk-proj-abcdefghijklmnopqrstuv is ready";
+    routines.update(routineId, { pushLine });
+    const renamed = await submit({ action: "update", routineId, changes: { name: "Renamed" } });
+    expect(undo(service, renamed.requestId)).toMatchObject({ state: "undone", action: "update" });
+    expect(routines.listRoutines()[0]).toMatchObject({ name, pushLine });
+  });
+
+  it.each([
+    ["pause", false], ["pause", true], ["resume", false], ["resume", true],
+  ] as const)("restores the previous enabled state after %s from %s", async (action, enabled) => {
+    const { service, routines, clock } = own();
+    const saved = routines.create({ botId: "bot-a", name: "Status fixture", prompt: "Check the queue.", enabled,
+      schedule: { type: "daily", time: "09:00", weekdays: [1] } });
+    clock.now += 1_000;
+    const applied = await service.submit({ botId: "bot-a", threadId: "ask-thread", proposal: { action, routineId: saved.id } });
+    expect(routines.listRoutines()[0]?.enabled).toBe(action === "resume");
+    expect(undo(service, applied.requestId)).toMatchObject({ state: "undone" });
+    expect(routines.listRoutines()[0]?.enabled).toBe(enabled);
+  });
+
+  it.each(["pause", "resume"] as const)("undoes an unchanged %s without disclosing instructions or losing attachments", async (action) => {
+    const { service, routines, store, clock } = own();
+    const enabled = action === "resume";
+    const prompt = "Use token=fixture-private-value.";
+    const attachments = [{ id: "context", name: "Context", path: "/fixture/context.txt", kind: "file" as const, size: 20 }];
+    const saved = routines.create({ botId: "bot-a", name: "Private status fixture", prompt, enabled, attachments,
+      schedule: { type: "daily", time: "09:00", weekdays: [1] } });
+    clock.now += 1_000;
+    const applied = await service.submit({ botId: "bot-a", threadId: "ask-thread", proposal: { action, routineId: saved.id } });
+    const receipt = store.messagesFor("ask-thread")[0]!.card!;
+    expect(JSON.stringify(receipt)).not.toContain("fixture-private-value");
+    expect(undo(service, applied.requestId)).toMatchObject({ state: "undone" });
+    expect(routines.listRoutines()[0]).toMatchObject({ enabled, prompt, attachments });
+  });
+
+  it.each(["pause", "resume"] as const)("still undoes a legacy %s receipt without a before snapshot", async (action) => {
+    const { service, routines, store, clock } = own();
+    const enabled = action === "pause";
+    const saved = routines.create({ botId: "bot-a", name: "Legacy status fixture", prompt: "Check the queue.", enabled,
+      schedule: { type: "daily", time: "09:00", weekdays: [1] } });
+    clock.now += 1_000;
+    const applied = await service.submit({ botId: "bot-a", threadId: "ask-thread", proposal: { action, routineId: saved.id } });
+    delete store.messagesFor("ask-thread")[0]!.card!.routineRequest!.undo!.before;
+    expect(undo(service, applied.requestId)).toMatchObject({ state: "undone" });
+    expect(routines.listRoutines()[0]?.enabled).toBe(enabled);
+  });
+
+  it.each([
+    ["pause", "name"], ["resume", "name"], ["pause", "prompt"], ["resume", "prompt"],
+  ] as const)("keeps %s Undo valid when redacting a maximum-length %s", async (action, field) => {
+    const { service, routines, store, clock } = own();
+    const name = field === "name" ? `${"x".repeat(65)} token=12345678` : "Status fixture";
+    const prompt = field === "prompt" ? `${"x".repeat(19_985)} token=12345678` : "Check the queue.";
+    const enabled = action === "resume";
+    const saved = routines.create({ botId: "bot-a", name, prompt, enabled,
+      schedule: { type: "daily", time: "09:00", weekdays: [1] } });
+    clock.now += 1_000;
+    const applied = await service.submit({ botId: "bot-a", threadId: "ask-thread", proposal: { action, routineId: saved.id } });
+    const receipt = JSON.parse(JSON.stringify(store.messagesFor("ask-thread")[0]!.card!.routineRequest));
+    expect(routineRequestCardDataSchema.safeParse(receipt).success).toBe(true);
+    expect(JSON.stringify(receipt)).not.toContain("12345678");
+    expect(receipt.undo.before.enabled).toBe(enabled);
+    expect(undo(service, applied.requestId)).toMatchObject({ state: "undone" });
+    expect(routines.listRoutines()[0]).toMatchObject({ name, prompt, enabled });
+  });
+
+  it.each(["pause", "resume"] as const)("restores %s state without changing a fractional once timestamp", async (action) => {
+    const { service, routines, store, clock } = own();
+    const enabled = action === "resume";
+    const schedule = { type: "once" as const, at: clock.now + 60_000.5 };
+    const saved = routines.create({ botId: "bot-a", name: "Fractional time", prompt: "Check the queue.", enabled, schedule });
+    clock.now += 1_000;
+    const applied = await service.submit({ botId: "bot-a", threadId: "ask-thread", proposal: { action, routineId: saved.id } });
+    const receipt = JSON.parse(JSON.stringify(store.messagesFor("ask-thread")[0]!.card!.routineRequest));
+    expect(routineRequestCardDataSchema.safeParse(receipt).success).toBe(true);
+    expect(receipt.undo.before.enabled).toBe(enabled);
+    expect(undo(service, applied.requestId)).toMatchObject({ state: "undone" });
+    expect(routines.listRoutines()[0]).toMatchObject({ enabled, schedule });
   });
 
   it("undoes each kind of change once, and refuses a run or a stale change", async () => {

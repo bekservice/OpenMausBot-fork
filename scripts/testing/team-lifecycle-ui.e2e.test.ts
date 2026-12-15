@@ -8,7 +8,7 @@ import { waitForExit } from "../../server/testing/cleanup.ts";
 import { runControlOmb } from "../control-omb.ts";
 import { request } from "../mcp-server.ts";
 import { mountPreview, type MountedPreview } from "./preview-fixture.ts";
-import { UI_TOOLS_DIR } from "./control-omb-ui.ts";
+import { ENABLE_ADVANCED_UI, OPEN_SIDEBAR_TOOLS, UI_TOOLS_DIR } from "./control-omb-ui.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const binary = resolveAgentBrowserBinary({ dataDir: UI_TOOLS_DIR, env: process.env });
@@ -37,6 +37,7 @@ if (!enabled) console.log("skipping team lifecycle UI e2e: set OMB_UI_E2E=1 to i
     fixtureHandle = info!.ui;
     fixtureLog = info!.logPath;
     const ui = (verb: string, ...args: string[]) => runControlOmb(["ui", verb, "--ui", info.ui, ...args]) as Promise<Record<string, any>>;
+    await ui("eval", "--js", ENABLE_ADVANCED_UI);
     const target = async (name: string, roles: string[]) => {
       let matches: Array<[string, { name: string; role: string }]> = [];
       await expect.poll(async () => {
@@ -76,7 +77,7 @@ if (!enabled) console.log("skipping team lifecycle UI e2e: set OMB_UI_E2E=1 to i
     const b = (await control("new-bot", "--name", "Engineer", "--section", "Engineering") as any).bot;
 
     await click("New or share");
-    await click("Create department");
+    await click("Add department");
     await type("Department name", "Delivery");
     await click("Create department");
     await expect.poll(snapshot, { timeout: 10_000 }).toContain('button "Delivery"');
@@ -110,7 +111,7 @@ if (!enabled) console.log("skipping team lifecycle UI e2e: set OMB_UI_E2E=1 to i
     await type("Department name", "Delivery");
     await click("Save name");
     await expect.poll(snapshot).toContain('button "Delivery"');
-    await click("Tools");
+    await ui("eval", "--js", OPEN_SIDEBAR_TOOLS);
     await click("Team map");
     await manage("Delivery");
     await click("Move bots to Delivery");
@@ -121,34 +122,21 @@ if (!enabled) console.log("skipping team lifecycle UI e2e: set OMB_UI_E2E=1 to i
     await manage("Delivery");
     await click("Move bots to Delivery");
     await click("Researcher");
-    // Hold only the creation response: persistence and SSE remain real, and
-    // the unsaved ticks above must survive the wait.
-    await ui("eval", "--js", `(() => {
-      const original = window.fetch.bind(window);
-      window.fetch = async (input, init) => {
-        if (String(input) !== '/api/bots' || init?.method !== 'POST') return original(input, init);
-        const response = await original(input, init);
-        window.createdTeamMember = (await response.clone().json()).bot;
-        await new Promise(resolve => { window.releaseTeamMember = resolve; });
-        window.fetch = original;
-        return response;
-      };
-      return true;
-    })()`);
-    await click("New Bot");
-    let created: { id: string; name: string };
+    // New bot keeps the unsaved untick: it saves it, closes the dialog and makes the bot in the department.
+    const before = new Set((await api("/api/bots?messages=0")).bots.map((bot: any) => bot.id));
+    await click("New bot");
+    let created: { id: string; name: string } | undefined;
     await expect.poll(async () => {
-      created = (await ui("eval", "--js", "window.createdTeamMember ?? null")).result;
-      return Boolean(created?.id);
+      created = (await api("/api/bots?messages=0")).bots.find((bot: any) => !before.has(bot.id));
+      return Boolean(created);
     }, { timeout: 10_000 }).toBe(true);
-    await ui("eval", "--js", "window.releaseTeamMember(); true");
-    const checked = async (name: string) => (await ui("eval", "--js",
-      `document.querySelector(${JSON.stringify(`[role="checkbox"][aria-label=${JSON.stringify(name)}]`)})?.getAttribute('aria-checked')`)).result;
-    await expect.poll(() => checked(created!.name), { timeout: 10_000 }).toBe("true");
-    expect(await checked("Researcher")).toBe("false");
-    await click("Save");
-    await expect.poll(async () => (await api("/api/bots?messages=0")).bots.find((bot: any) => bot.id === a.id)?.section).toBeUndefined();
+    expect((await api("/api/bots?messages=0")).bots.find((bot: any) => bot.id === a.id)?.section).toBeUndefined();
     expect((await api("/api/bots?messages=0")).bots.find((bot: any) => bot.id === created!.id)?.section).toBe("Delivery");
+    expect((await ui("eval", "--js", "Boolean(document.querySelector('#team-dialog-title'))")).result, "no dialog is left behind").toBe(false);
+    if (!(await ui("eval", "--js", "Boolean(document.querySelector('[data-team-key]'))")).result) {
+      await ui("eval", "--js", OPEN_SIDEBAR_TOOLS);
+      await click("Team map");
+    }
     await manage("Delivery");
     await click("Edit Delivery shared instructions");
     await type("Delivery shared instructions", "Research first, then build and review.");
@@ -157,15 +145,15 @@ if (!enabled) console.log("skipping team lifecycle UI e2e: set OMB_UI_E2E=1 to i
 
     await ui("eval", "--js", "location.reload(); true");
     await expect.poll(snapshot, { timeout: 15_000 }).toContain('button "Delivery"');
-    await click("Tools");
+    await ui("eval", "--js", OPEN_SIDEBAR_TOOLS);
     await click("Team map");
     await manage("Delivery");
     expect(await snapshot()).toContain("Edit Delivery shared instructions");
     // A second fixture client moves the bots out. SSE must keep the empty
     // team visible and make rename/delete available without a reload.
     await api("/api/sidebar-sections", "POST", { name: "", botIds: [a.id, b.id, created!.id] });
-    await expect.poll(snapshot, { timeout: 10_000 }).toContain("Rename Delivery team");
-    await click("Rename Delivery team");
+    await expect.poll(snapshot, { timeout: 10_000 }).toContain("Rename Delivery department");
+    await click("Rename Delivery department");
     await type("Department name", "Launch");
     await click("Save name");
     await manage("Launch");
@@ -213,7 +201,7 @@ if (!enabled) console.log("skipping team lifecycle UI e2e: set OMB_UI_E2E=1 to i
     // requiring the team map. Cancel and Escape must leave its brief intact.
     await api("/api/sidebar-sections", "POST", { name: "Sidebar empty" });
     await api("/api/section-context?section=Sidebar%20empty", "PUT", { text: "Keep this until deletion is confirmed." });
-    await click("Delete Sidebar empty section");
+    await click("Delete Sidebar empty department");
     await expect.poll(snapshot).toContain('alertdialog "Delete Sidebar empty department?"');
     expect(await focused()).toBe("Cancel");
     await ui("press", "--keys", "Shift+Tab");
@@ -221,14 +209,14 @@ if (!enabled) console.log("skipping team lifecycle UI e2e: set OMB_UI_E2E=1 to i
     await ui("press", "--keys", "Tab");
     expect(await focused()).toBe("Cancel");
     await ui("press", "--keys", "Escape");
-    await expect.poll(focused).toBe("Delete Sidebar empty section");
+    await expect.poll(focused).toBe("Delete Sidebar empty department");
     expect((await api("/api/sidebar-sections")).sections).toContain("Sidebar empty");
     expect((await api("/api/section-context?section=Sidebar%20empty")).text).toBe("Keep this until deletion is confirmed.");
-    await click("Delete Sidebar empty section");
+    await click("Delete Sidebar empty department");
     await click("Cancel");
-    await expect.poll(focused).toBe("Delete Sidebar empty section");
+    await expect.poll(focused).toBe("Delete Sidebar empty department");
     expect((await api("/api/sidebar-sections")).sections).toContain("Sidebar empty");
-    await click("Delete Sidebar empty section");
+    await click("Delete Sidebar empty department");
     await click("Delete department");
     await expect.poll(async () => (await api("/api/sidebar-sections")).sections.includes("Sidebar empty")).toBe(false);
     await expect.poll(() => evaluate('Boolean(document.querySelector("[data-sidebar-section-id=\\"section:Sidebar empty\\"]"))')).toBe(false);
@@ -241,11 +229,11 @@ if (!enabled) console.log("skipping team lifecycle UI e2e: set OMB_UI_E2E=1 to i
     const transcript = (await control("messages", "--bot", a.id, "--limit", "10") as any).messages;
     expect(transcript.length).toBeGreaterThan(0);
     const deleteSectionByIcon = async (name: string) => {
-      await click(`Delete ${name} section`);
+      await click(`Delete ${name} department`);
       await expect.poll(snapshot).toContain(`alertdialog "Delete ${name} department?"`);
       expect(await focused()).toBe("Cancel");
       expect(await evaluate("document.querySelector('[role=alertdialog]')?.textContent")).toContain(
-        "Bots and group chats move to General with their conversations intact.",
+        "Its bots and group chats stay, with their conversations, outside any department.",
       );
       await click("Delete department");
       await expect.poll(async () => (await api("/api/sidebar-sections")).sections.includes(name)).toBe(false);

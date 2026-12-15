@@ -27,7 +27,19 @@ export interface WorkspaceLeftBehind {
 
 export type WorkspaceBackupClientState = Record<string, string>;
 
+export type WorkspaceBackupExportStatus =
+  | { state: "running" }
+  | { state: "ready"; id: string; filename: string; expiresInMs: number }
+  | { state: "failed"; error: string; errorKey?: string; errorParams?: Record<string, string | number> };
+
 export interface WorkspaceBackupPrivateMetadata {
   summary: WorkspaceBackupSummary;
   clientState: WorkspaceBackupClientState;
 }
+
+/** An uploaded backup being opened and checked (`/api/workspace-backup/preview-jobs/<id>`): `ready` carries what a
+ * restore of it would bring, under the id a restore names. */
+export type WorkspaceBackupPreviewStatus =
+  | { state: "running" }
+  | { state: "ready"; id: string; summary: WorkspaceBackupSummary }
+  | { state: "failed"; error: string; errorKey?: string; errorParams?: Record<string, string | number> };

@@ -4,31 +4,23 @@ import { t } from "@/lib/i18n";
 import { useCopyFeedback } from "@/lib/copy-text";
 import { botUnreadThreadIds, markBotRead } from "@/lib/folder-read";
 import { useShowThreads } from "@/lib/thread-preferences";
-import { api, useStore, type Bot } from "@/state/store";
+import { api, type Bot } from "@/state/store";
 import { announceArchiveNotice, archiveBotWithNotice } from "../bot-archive";
+import { moveBotsToSection } from "../bot-sections";
 import { currentArchivableBot, type BotConfirmKind } from "../Sidebar";
-
-export function teamNames(state: Pick<ReturnType<typeof useStore>["state"], "sections" | "bots" | "groups">): string[] {
-  return [
-    ...new Set([
-      ...(state.sections ?? []),
-      ...state.bots.filter((b) => !b.hidden && b.section).map((b) => b.section!),
-      ...state.groups.filter((g) => g.section).map((g) => g.section!),
-    ]),
-  ];
-}
+import { sameFields, useStoreDispatch, useStoreSelector } from "@/state/store-select";
+import { useStoreRef } from "@/state/store-ref";
 
 export function useBotActions(bot: Bot) {
-  const { state, dispatch } = useStore();
+  const state = useStoreSelector((s) => ({ deletingBots: s.deletingBots }), sameFields), store = useStoreRef(), dispatch = useStoreDispatch();
   const showThreads = useShowThreads();
-  const remoteClient = window.ogb?.remoteClient?.active === true;
   const [confirm, setConfirm] = useState<BotConfirmKind | null>(null);
   const [reading, setReading] = useState(false);
   const [readError, setReadError] = useState<string | null>(null);
   const readInFlight = useRef(false);
   const copy = useCopyFeedback(bot.threadId);
 
-  const visibleBotCount = state.bots.filter((candidate) => !candidate.hidden).length;
+  const visibleBotCount = useStoreSelector((s) => s.bots.filter((candidate) => !candidate.hidden).length);
   const archiveHint = bot.chiefOfStaff
     ? t("sidebar.bot.archiveBlockedChief")
     : visibleBotCount <= 1
@@ -55,12 +47,13 @@ export function useBotActions(bot: Bot) {
   };
 
   // The sidebar's own archive path: its corner notice says "Archived" with Undo, or why it failed.
-  const archive = async () => {
-    const current = currentArchivableBot(state.bots, bot.id);
+  const archive = async (id: string) => {
+    const { bots, selectedId } = store.state();
+    const current = currentArchivableBot(bots, id);
     if (!current) return;
     await archiveBotWithNotice(current, {
-      bots: state.bots,
-      selectedId: state.selectedId,
+      bots,
+      selectedId,
       dispatch,
       showThreads,
       notify: (notice) => {
@@ -71,7 +64,10 @@ export function useBotActions(bot: Bot) {
   };
 
   const requestArchive = () => {
-    if (currentArchivableBot(state.bots, bot.id)) setConfirm("archive");
+    // Archiving is undone from the sidebar's notice, so it asks nothing first.
+    if (!currentArchivableBot(store.state().bots, bot.id)) return;
+    dispatch({ type: "toggleSettings", open: false });
+    void archive(bot.id);
   };
 
   const confirmed = () => {
@@ -79,22 +75,18 @@ export function useBotActions(bot: Bot) {
     setConfirm(null);
     if (!kind) return;
     dispatch({ type: "toggleSettings", open: false });
-    if (kind === "archive") void archive();
+    if (kind === "archive") void archive(bot.id);
     else dispatch({ type: "deleteBot", botId: bot.id });
   };
 
+  const archiveInstead = (other: Pick<Bot, "id">) => {
+    setConfirm(null);
+    dispatch({ type: "toggleSettings", open: false });
+    void archive(other.id);
+  };
+
   const moveToTeam = (section: string) => {
-    if ((bot.section?.trim() ?? "") === section) return;
-    if (!remoteClient) {
-      dispatch({ type: "updateBot", botId: bot.id, patch: { section } });
-      return;
-    }
-    void api("/api/sidebar-sections", {
-      method: "POST",
-      body: JSON.stringify({ name: section, botIds: [bot.id] }),
-    })
-      .then(({ bots }) => bots.forEach((updated: Bot) => dispatch({ type: "botPatched", bot: updated })))
-      .catch((cause) => dispatch({ type: "error", message: cause instanceof Error ? cause.message : String(cause) }));
+    if ((bot.section?.trim() ?? "") !== section) moveBotsToSection(dispatch, [bot.id], section);
   };
 
   return {
@@ -113,6 +105,7 @@ export function useBotActions(bot: Bot) {
     confirm,
     cancelConfirm: () => setConfirm(null),
     confirmed,
+    archiveInstead,
     deleting: state.deletingBots[bot.id] === true,
     moveToTeam,
   };

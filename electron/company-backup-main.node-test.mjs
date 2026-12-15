@@ -7,6 +7,7 @@ import localOrigin from "./local-origin.cjs";
 import environments from "./environments.cjs";
 import { randomUUID } from "node:crypto";
 import { createCompanyBackupSchedule } from "./company-backup-schedule.mjs";
+import { withPlacePage } from "./place-page-test-fixture.mjs";
 
 // Production main functions without importing Electron main (which would start the app); all IO is synthetic.
 // Windows checkouts can have CRLF line endings; the source checks below match "\n".
@@ -58,6 +59,7 @@ function fixture() {
       return store;
     },
     createManagedDesktopClient: options => { f.onState = options.onState; f.clientOptions = options; return client; },
+    tailnetShare: { recheck: () => { f.tailnetRechecks = (f.tailnetRechecks ?? 0) + 1; } },
     createOrgLibrary: options => { f.libraryOptions = options; return f.library; },
     managedDesktopRelay: { sendLibrary: async (proc, library) => { f.librarySent.push({ proc, library }); } },
     installCloudPlanIpc: () => {},
@@ -83,7 +85,7 @@ function fixture() {
       assert.equal(url, `${ORIGIN}/api/workspace-backup/restore`);
       return f.restoreResponse();
     },
-  });
+  }); withPlacePage(context);
   vm.runInContext(`${functions}\n${registrations}`, context, { filename: "main.mjs (company backup boundary fixture)" });
   context.ensureManagedDesktop();
   return Object.assign(f, {
@@ -318,6 +320,13 @@ for (const state of [{ status: "signed-out" }, { status: "reauth-required" }, { 
     assert.equal(f.context.companyBackupState.busy, true, "Cleanup remains busy until the active operation settles");
   });
 }
+
+test("every change to the organization's state reaches the tailnet share, which follows its policy", () => {
+  const f = fixture();
+  f.onState({ status: "connected", cloudBackups: true });
+  f.onState({ status: "connected", cloudBackups: true });
+  assert.equal(f.tailnetRechecks, 2);
+});
 
 test("backup IPC requires the local main window's exact main frame", async () => {
   const f = fixture();

@@ -6,13 +6,18 @@ import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
 import { BOT_PROFILE_LIMITS, fitsOnOneLine } from "../../shared/bot-profile.ts";
+import { normalizeCronSchedule, type RoutineCronSchedule } from "../../shared/routine-schedule.ts";
+import { ROUTINE_RUN_LIMIT_MAX_MINUTES, ROUTINE_RUN_LIMIT_MIN_MINUTES } from "../../shared/routines.ts";
 import { parseSkillMd } from "../../shared/skill-md.ts";
 import { parseToolScope, type ToolScope } from "../../shared/tool-scope.ts";
+import { EFFORT_LEVELS } from "../../shared/wire.ts";
 import { usageError } from "./args.ts";
 
 export const TEAM_BRIEF_MAX_BYTES = 24_000;
 export const ROOM_BRIEF_MAX_CHARS = 12_000;
 export const SKILL_MAX_BYTES = 262_144;
+export const ROUTINE_NAME_MAX_CHARS = 80;
+export const ROUTINE_PROMPT_MAX_CHARS = 20_000;
 
 const secret = z.union([
   z.object({ env: z.string().trim().min(1) }).strict(),
@@ -28,6 +33,8 @@ const enginesSchema = z.object({
   openrouter: keyOnly.optional(),
   xai: keyOnly.optional(),
   groq: keyOnly.optional(),
+  greenference: keyOnly.optional(),
+  modelgo: keyOnly.optional(),
   mistral: keyOnly.optional(),
   cerebras: keyOnly.optional(),
   openaiCompatible: z.object({ key: secret, baseUrl: z.union([url, secret]) }).strict().optional(),
@@ -42,7 +49,7 @@ const botFields = {
   description: z.string().max(BOT_PROFILE_LIMITS.description, `must be at most ${BOT_PROFILE_LIMITS.description} characters`).optional(),
   soul: textOrFile.optional(),
   model: z.string().regex(/^[\w.-]+\/\S.*$/, "must be INSTANCE/MODEL, such as claude/claude-sonnet-5-5").optional(),
-  effort: z.enum(["none", "low", "medium", "high", "xhigh", "max"]).optional(),
+  effort: z.enum(EFFORT_LEVELS).optional(),
   approval: z.enum(["ask", "edits", "auto", "full"], { error: "must be ask, edits, auto or full (custom is set in the desktop app)" }).optional(),
   computer: z.enum(["auto", "off", "browser", "local", "vm", "cloud"]).optional(),
   cwd: z.string().min(1).optional(),
@@ -74,6 +81,22 @@ const teamFileSchema = z.object({
     brief: textOrFile.optional(),
     responder: z.string().trim().min(1).optional(),
   }).strict()).optional(),
+  routines: z.array(z.object({
+    name: oneLine("a routine name", ROUTINE_NAME_MAX_CHARS).pipe(z.string().trim().min(1, "must not be empty")),
+    was: oneLine("a routine name", ROUTINE_NAME_MAX_CHARS).pipe(z.string().trim().min(1, "must not be empty")).optional(),
+    bot: z.string().trim().min(1),
+    schedule: z.object({
+      type: z.literal("cron"),
+      expression: z.string().trim().min(1),
+      timeZone: z.string().trim().min(1),
+    }).strict(),
+    prompt: textOrFile,
+    enabled: z.boolean().optional(),
+    overlap: z.enum(["skip", "queue"]).optional(),
+    sameConversation: z.boolean().optional(),
+    runOn: z.enum(["maus", "cloud"]).optional(),
+    timeoutMinutes: z.number().int().min(ROUTINE_RUN_LIMIT_MIN_MINUTES).max(ROUTINE_RUN_LIMIT_MAX_MINUTES).optional(),
+  }).strict()).optional(),
 }).strict();
 
 export type Secret = z.infer<typeof secret>;
@@ -101,6 +124,19 @@ export interface DesiredBot {
   skills: DesiredSkill[];
 }
 export interface DesiredRoom { name: string; team?: string; members: string[]; brief?: string; responder?: string }
+export interface DesiredRoutine {
+  name: string;
+  was?: string;
+  bot: string;
+  schedule: RoutineCronSchedule;
+  /** undefined when the file's prompt holds a redaction marker («redacted …»). */
+  prompt?: string;
+  enabled?: boolean;
+  overlap?: "skip" | "queue";
+  sameConversation?: boolean;
+  runOn?: "maus" | "cloud";
+  timeoutMinutes?: number;
+}
 export interface DesiredTeam { name: string; brief?: string; prune: boolean }
 export interface DesiredEngine { kind: string; key: Secret; baseUrl?: string | Secret; everyClaudeBot?: boolean; install?: boolean }
 
@@ -110,11 +146,13 @@ export interface TeamFile {
   teams: DesiredTeam[];
   bots: DesiredBot[];
   rooms: DesiredRoom[];
+  /** undefined when the file has no `routines:` key: apply then leaves every routine as it is, even with --prune. */
+  routines?: DesiredRoutine[];
   warnings: string[];
 }
 
 const ENGINE_KIND: Record<string, string> = {
-  claude: "claude", openai: "openai", openrouter: "openrouter", xai: "xai", groq: "groq", mistral: "mistral", cerebras: "cerebras",
+  claude: "claude", openai: "openai", openrouter: "openrouter", xai: "xai", groq: "groq", greenference: "greenference", modelgo: "modelgo", mistral: "mistral", cerebras: "cerebras",
   openaiCompatible: "openai-compatible",
 };
 
@@ -258,6 +296,33 @@ export function checkTeamFile(input: TeamFileInput, file: string, dir: string): 
     if (brief !== undefined && brief.trimEnd().length > ROOM_BRIEF_MAX_CHARS) throw usageError(`${where}: brief is over ${ROOM_BRIEF_MAX_CHARS} characters`);
     return { name: room.name, ...(room.team ? { team: room.team } : {}), members: room.members, ...(brief !== undefined ? { brief } : {}), ...(room.responder ? { responder: room.responder } : {}) };
   });
+  const routineSeen = new Set<string>();
+  const routines: DesiredRoutine[] | undefined = input.routines?.map((routine) => {
+    const where = `routine "${routine.name}" for "${routine.bot}"`;
+    const dedupeKey = `${key(routine.bot)}\0${key(routine.name)}`;
+    if (routineSeen.has(dedupeKey)) throw usageError(`routines: "${routine.name}" for "${routine.bot}" is listed twice`);
+    routineSeen.add(dedupeKey);
+    let schedule: RoutineCronSchedule;
+    try {
+      schedule = normalizeCronSchedule(routine.schedule);
+    } catch (error) {
+      throw usageError(`${where}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const prompt = kept(text(dir, routine.prompt, `${where} prompt`), `${where}: its prompt`);
+    if (prompt !== undefined) {
+      if (!prompt.trim()) throw usageError(`${where}: prompt must not be empty`);
+      if (prompt.trim().length > ROUTINE_PROMPT_MAX_CHARS) throw usageError(`${where}: prompt is over ${ROUTINE_PROMPT_MAX_CHARS} characters`);
+    }
+    return {
+      name: routine.name, ...(routine.was ? { was: routine.was } : {}), bot: routine.bot, schedule,
+      ...(prompt !== undefined ? { prompt } : {}),
+      ...(routine.enabled !== undefined ? { enabled: routine.enabled } : {}),
+      ...(routine.overlap !== undefined ? { overlap: routine.overlap } : {}),
+      ...(routine.sameConversation !== undefined ? { sameConversation: routine.sameConversation } : {}),
+      ...(routine.runOn !== undefined ? { runOn: routine.runOn } : {}),
+      ...(routine.timeoutMinutes !== undefined ? { timeoutMinutes: routine.timeoutMinutes } : {}),
+    };
+  });
   const engines: DesiredEngine[] = Object.entries(input.engines ?? {}).flatMap(([name, value]) => {
     if (!value) return [];
     const spec = value as { key: Secret; baseUrl?: string | Secret; everyClaudeBot?: boolean; install?: boolean };
@@ -265,5 +330,5 @@ export function checkTeamFile(input: TeamFileInput, file: string, dir: string): 
     return [{ kind: ENGINE_KIND[name]!, key: anchored(spec.key), ...(spec.baseUrl !== undefined ? { baseUrl: anchored(spec.baseUrl) } : {}),
       ...(spec.everyClaudeBot !== undefined ? { everyClaudeBot: spec.everyClaudeBot } : {}), ...(spec.install ? { install: true } : {}) }];
   });
-  return { path: file, engines, teams, bots, rooms, warnings };
+  return { path: file, engines, teams, bots, rooms, routines, warnings };
 }

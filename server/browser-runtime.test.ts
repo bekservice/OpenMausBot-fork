@@ -1,9 +1,12 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { delimiter, join, posix, win32 } from "node:path";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { addHeldSecretScrubber, HELD_SECRET_MASK } from "../shared/redact.ts";
+import { BROWSER_VIEWPORT } from "./browser-page-size.ts";
 import { BROWSER_CALL_DEFAULTS, BROWSER_HOVER_TOOL, BROWSER_RESTART_TOOL, BROWSER_UPLOAD_TOOL, BrowserRuntime, TransportError, browserRuntimeEnv, formatBrowserTiming, type BrowserSpawnSpec, type BrowserTiming } from "./browser-runtime.ts";
+import { launchSettingsKey } from "./browser-launch-key.ts";
+import { BrowserRoom } from "./browser-room.ts";
 import { HARNESS_CALL_BUDGET_MS, HARNESS_PROXY_TIMEOUT_MS } from "./harness-budget.ts";
 import { RelayPorts } from "./browser-relay.ts";
 import { BrowserSteps, type StepCall, type StepContext } from "./browser-steps.ts";
@@ -227,6 +230,7 @@ lines.on('line', line => {
   else if (m.params.name === 'agent_browser_snapshot' && process.env.HANG_VERIFICATION === '1') return;
   else if (m.params.name === 'agent_browser_snapshot' && process.env.EMPTY_VERIFICATION === '1') result = { content:[] };
   else if (m.params.name === 'agent_browser_snapshot' && process.env.FAIL_VERIFICATION === '1') result = { isError:true, content:[{type:'text',text:'Snapshot unavailable'}] };
+  else if (m.params.name === 'agent_browser_snapshot' && process.env.SNAPSHOT_ORIGIN) result = { content:[{type:'text',text:'(empty page)'}], structuredContent:{ response:{ success:true, data:{ origin:process.env.SNAPSHOT_ORIGIN, refs:{}, snapshot:'(empty page)' }, error:null } } };
   // LEAK: a page that shows a filled password back, in every kind of result.
   else if (process.env.LEAK && m.params.name !== 'agent_browser_get_url') result = { content:[{type:'text',text:'page says ' + process.env.LEAK},{type:'image',data:'AAAA',mimeType:'image/png'}], structuredContent:{ value: process.env.LEAK } };
   else if (m.params.name === 'agent_browser_eval' && process.env.FAIL_EVAL === '1') result = { isError:true, content:[{type:'text',text:'Evaluation failed'}] };
@@ -254,6 +258,12 @@ function daemonSpec(): { spec: BrowserSpawnSpec; busy: string; calls: () => stri
 }
 
 describe("server-owned browser MCP runtime", () => {
+  it.runIf(process.platform === "linux")("starts a bot's browser engine first in line when memory runs out, before the server", async () => {
+    const value = runtime();
+    const listed = await value.agentRpc("scored", spec(), "tools/list", {}) as { pid: number };
+    expect(readFileSync(`/proc/${listed.pid}/oom_score_adj`, "utf8").trim()).toBe("1000");
+  });
+
   it("never lets agent_browser_read fetch an address itself, around the browser and its egress gate", async () => {
     const value = runtime();
     const daemon = spec();
@@ -350,6 +360,36 @@ describe("server-owned browser MCP runtime", () => {
     expect(result.content[1].text).toContain("sign-in");
     expect(result.content[1].text).toContain("Its refs are current");
     expect(JSON.parse(result.content[2].text)).toEqual({ name: "agent_browser_snapshot", arguments: { compact: true } });
+  });
+  it("rejects a successful website navigation whose verification observes about:blank, without retrying", async () => {
+    const daemon = daemonSpec();
+    daemon.spec.env.SNAPSHOT_ORIGIN = "about:blank";
+    try {
+      const result = await runtime().agentRpc("lost-page", daemon.spec, "tools/call", {
+        name: "agent_browser_open", arguments: { url: "https://example.com" },
+      }) as { isError?: boolean; content: Array<{ text: string }> };
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text).name).toBe("agent_browser_open");
+      expect(result.content[1].text).toContain("verification failed");
+      expect(result.content[1].text).not.toContain("Its refs are current");
+      expect(result.content[2].text).toBe("(empty page)");
+      expect(daemon.calls()).toEqual(["agent_browser_open", "agent_browser_snapshot"]);
+    } finally { daemon.cleanup(); }
+  });
+  it.each([
+    [{ url: "about:blank" }, "about:blank"],
+    [{}, "about:blank"],
+    [{ url: "https://example.com" }, "https://example.com/"],
+    [{ url: "https://example.com" }, "https://signin.example.net/login"],
+  ])("allows an intentional blank page, empty website or redirect: %j -> %s", async (args, origin) => {
+    const daemon = spec();
+    daemon.env.SNAPSHOT_ORIGIN = origin;
+    const result = await runtime().agentRpc("allowed-page", daemon, "tools/call", {
+      name: "agent_browser_open", arguments: args,
+    }) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).not.toBe(true);
+    expect(result.content[1].text).toContain("Its refs are current");
+    expect(result.content[2].text).toBe("(empty page)");
   });
   it("says what an action changed on the page, read with eval so the model's refs stay valid", async () => {
     const result = await runtime().agentRpc("act", spec(), "tools/call", {
@@ -521,7 +561,9 @@ describe("server-owned browser MCP runtime", () => {
     expect(responses.map((r) => r.pid)).toEqual([list.pid, list.pid]);
     expect(responses[0].content[0].text).toContain("first");
     expect(responses[1].content[0].text).toContain("second");
-    const other = await value.agentRpc("two", spec(), "tools/list", {}) as { pid: number };
+    // Another session's list is the same answer and starts no engine process of its own; its calls get their own client.
+    expect(await value.agentRpc("two", spec(), "tools/list", {})).toEqual(list);
+    const other = await value.agentRpc("two", spec(), "tools/call", { name: "echo", arguments: { text: "other" } }) as { pid: number };
     expect(other.pid).not.toBe(list.pid);
     await value.take("one", "owner");
     await expect(value.agentRpc("one", spec(), "tools/call", { name: "echo" })).rejects.toThrow(/paused/);
@@ -555,6 +597,53 @@ describe("server-owned browser MCP runtime", () => {
     await expect(silent.agentRpc("t", spec(), "tools/call", { name: BROWSER_HOVER_TOOL, arguments: { selector: "#menu" } }))
       .resolves.toMatchObject({ isError: true, content: [{ text: expect.stringMatching(/did not answer this agent_browser_hover call/) }] });
     expect(silent.interrupted("t")).toBe(true);
+  });
+
+  it("sends every call of a session whose engine is remote there, never to the home's engine, and recovers a lost call there", async () => {
+    const daemon = daemonSpec();
+    onTestFinished(daemon.cleanup);
+    const tools: Array<[string, Record<string, unknown>]> = [];
+    const commands: Array<Record<string, unknown>> = [];
+    let page = "Ready";
+    let silent = false;
+    const remote = {
+      tool: async (name: string, args: Record<string, unknown>) => {
+        tools.push([name, args]);
+        if (silent && name === "agent_browser_click") throw new TransportError("The browser did not answer in time.");
+        if (name === "agent_browser_eval") return { content: [{ type: "text", text: JSON.stringify(JSON.stringify({ url: "http://far.test/", title: "Far", text: page })) }] };
+        if (name === "agent_browser_click") { page = "Clicked far"; return { content: [{ type: "text", text: "Done" }] }; }
+        if (name === "agent_browser_get_url") return { content: [{ type: "text", text: "http://far.test/after" }] };
+        if (name === "agent_browser_snapshot") return { content: [{ type: "text", text: '- button "Go" [ref=e1]' }] };
+        return { content: [{ type: "text", text: `ran ${name}` }] };
+      },
+      command: async () => { throw new Error("no page read in this test"); },
+      callCommand: async (body: Record<string, unknown>) => { commands.push(body); return { success: true, data: { uploaded: 1 }, launched: false }; },
+      screenshot: async () => Buffer.from(""),
+      loginEngine: async () => null,
+      plan: async () => { throw new Error("no plan in this test"); },
+    };
+    const relayCommand = vi.fn();
+    const value = runtime({ remote: (session) => (session === "far" ? remote : null), relayCommand });
+    const clicked = await value.agentRpc("far", daemon.spec, "tools/call", { name: "agent_browser_click", arguments: { selector: "@e1" } }) as { content: Array<{ text: string }> };
+    // The page read before and after it, as the home's engine reads it: through the remote engine too.
+    expect(tools.map(([name]) => name)).toEqual(["agent_browser_eval", "agent_browser_click", "agent_browser_eval"]);
+    expect(tools[1]).toEqual(["agent_browser_click", { selector: "@e1" }]);
+    expect(clicked.content.map((part) => part.text).join("\n")).toContain("Clicked far");
+    await value.agentRpc("far", daemon.spec, "tools/call", { name: "agent_browser_open", arguments: { url: "http://far.test/" } });
+    expect(tools.slice(3).map(([name]) => name)).toEqual(["agent_browser_open", "agent_browser_snapshot"]);
+    await value.agentRpc("far", daemon.spec, "tools/call", { name: BROWSER_UPLOAD_TOOL, arguments: { selector: "#cv", files: ["/home/user/.omb-browser/.uploads/k/cv.pdf"] } });
+    expect(commands).toEqual([{ action: "upload", selector: "#cv", files: ["/home/user/.omb-browser/.uploads/k/cv.pdf"] }]);
+    expect(relayCommand).not.toHaveBeenCalled();
+    // Lost there: latched as any lost call, and the check that it ended is asked there too.
+    silent = true;
+    await expect(value.agentRpc("far", daemon.spec, "tools/call", { name: "agent_browser_click", arguments: { selector: "@e1" } }))
+      .resolves.toMatchObject({ isError: true, content: [{ text: expect.stringContaining("did not answer this agent_browser_click call") }] });
+    expect(value.interrupted("far")).toBe(true);
+    const recovered = await value.agentRpc("far", daemon.spec, "tools/call", { name: "agent_browser_click", arguments: { selector: "@e1" } }) as { content: Array<{ text: string }> };
+    expect(recovered.content[0]!.text).toContain("The current page is http://far.test/after");
+    expect(tools.at(-1)).toEqual(["agent_browser_get_url", {}]);
+    // The home's own engine got no call at all.
+    expect(daemon.calls()).toEqual([]);
   });
 
   it("refuses upload and hover while a person controls the browser", async () => {
@@ -618,9 +707,27 @@ describe("server-owned browser MCP runtime", () => {
     expect(closeBrowser).toHaveBeenCalledWith("s", expect.objectContaining({ command: process.execPath }));
     const next = await value.agentRpc("s", spec(), "tools/call", { name: "echo", arguments: { text: "again" } }) as { content: Array<{ text: string }> };
     expect(next.content[0].text).toMatch(/sat unused and was closed.*saved sign-ins are kept/);
+    expect(next.content[0].text).not.toContain("to free memory");
     expect(next.content[1].text).toContain("again");
     const after = await value.agentRpc("s", spec(), "tools/call", { name: "echo", arguments: { text: "third" } }) as { content: Array<{ text: string }> };
     expect(after.content.map((part) => part.text).join("\n")).not.toMatch(/sat unused/);
+  });
+
+  it("keeps the reopened note for the call that reopens the browser, not one refused a slot", async () => {
+    const room = new BrowserRoom({ max: () => 1, spare: () => null, close: async () => false, waitMs: 30, pollMs: 10 });
+    const value = runtime({ closeBrowser: async () => true, room });
+    await value.agentRpc("s", spec(), "tools/call", { name: "echo", arguments: { text: "first" } });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(await value.closeIfIdle("s", 20)).toBe(true);
+    // Another bot's browser took the one slot while this one was closed.
+    expect(await room.enter("other", Date.now() + 1_000)).toBeNull();
+    const refused = await value.agentRpc("s", spec(), "tools/call", { name: "echo", arguments: { text: "again" } }) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(refused.isError).toBe(true);
+    expect(refused.content.map((part) => part.text)).toEqual([expect.stringMatching(/^1 browser is already open on this computer/)]);
+    room.left("other");
+    const reopened = await value.agentRpc("s", spec(), "tools/call", { name: "echo", arguments: { text: "third" } }) as { content: Array<{ text: string }> };
+    expect(reopened.content[0].text).toMatch(/sat unused and was closed/);
+    expect(reopened.content[1].text).toContain("third");
   });
 
   it("tells a bot whose temporary browser closed while idle that its sign-ins went with it", async () => {
@@ -632,6 +739,18 @@ describe("server-owned browser MCP runtime", () => {
     const next = await value.agentRpc("t", temporary, "tools/call", { name: "echo" }) as { content: Array<{ text: string }> };
     expect(next.content[0].text).toMatch(/sat unused and was closed.*temporary browser, so its sign-ins are gone too/);
     expect(next.content[0].text).not.toMatch(/are kept/);
+  });
+
+  it("tells a bot whose session moved to the Cloud's browser sandbox after an idle close that its sign-ins are kept", async () => {
+    const value = runtime({ closeBrowser: async () => true });
+    await value.agentRpc("m", spec(), "tools/call", { name: "echo" });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(await value.closeIfIdle("m", 10)).toBe(true);
+    // The next call attaches to the sandbox's Chrome, whose spec never saves state itself: the sign-ins live in its profile.
+    const sandbox = { ...spec(), env: { ...spec().env, AGENT_BROWSER_CDP: "ws://127.0.0.1:1/devtools/browser/x", AGENT_BROWSER_RESTORE_SAVE: "never" } };
+    const next = await value.agentRpc("m", sandbox, "tools/call", { name: "echo" }) as { content: Array<{ text: string }> };
+    expect(next.content[0].text).toMatch(/sat unused and was closed.*saved sign-ins are kept/);
+    expect(next.content[0].text).not.toMatch(/sign-ins are gone/);
   });
 
   it("never closes a browser in use: a bot's call, a person's hold or input", async () => {
@@ -754,12 +873,37 @@ describe("server-owned browser MCP runtime", () => {
     order.push(first.content[0]!.text);
     await value.agentRpc("s", spec(), "tools/call", { name: "echo", arguments: { text: "second" } });
     expect(applyViewport).toHaveBeenCalledOnce();
-    expect(applyViewport).toHaveBeenCalledWith(spec());
+    expect(applyViewport).toHaveBeenCalledWith(spec(), BROWSER_VIEWPORT);
     expect(order[0]).toBe("viewport");
     expect(order[1]).toContain("first");
     await value.close("s");
     await value.agentRpc("s", spec(), "tools/call", { name: "echo" });
     expect(applyViewport).toHaveBeenCalledTimes(2);
+  });
+
+  it("sizes the page for the panel a person watches once the bot's call ends, and back to the standard page at the bot's next call after they leave", async () => {
+    const sizes: Array<{ width: number; height: number }> = [];
+    const value = runtime({ applyViewport: async (_spec, size) => { sizes.push(size); } });
+    await value.agentRpc("s", spec(), "tools/call", { name: "echo" });
+    expect(sizes).toEqual([BROWSER_VIEWPORT]);
+    const unwatch = value.watch("s", spec());
+    const typing = deferred<{ ok: boolean; text: string }>();
+    const holding = value.withSecretInput("s", spec(), () => typing.promise);
+    const resizing = value.pageSizes.resize("s", { width: 400, height: 750 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sizes).toEqual([BROWSER_VIEWPORT]);
+    typing.resolve({ ok: true, text: "typed" });
+    await holding;
+    await resizing;
+    expect(sizes).toEqual([BROWSER_VIEWPORT, { width: 1280, height: 2400 }]);
+    const shot = await value.agentRpc("s", spec(), "tools/call", { name: "agent_browser_screenshot", arguments: {} }) as { content: Array<{ text: string }> };
+    expect(sizes).toHaveLength(2);
+    expect(JSON.parse(shot.content[0]!.text)).toMatchObject({ name: "agent_browser_screenshot", arguments: { format: "jpeg", quality: 80 } });
+    unwatch();
+    await value.pageSizes.resize("s", null);
+    expect(sizes).toHaveLength(2);
+    await value.agentRpc("s", spec(), "tools/call", { name: "echo" });
+    expect(sizes).toEqual([BROWSER_VIEWPORT, { width: 1280, height: 2400 }, BROWSER_VIEWPORT]);
   });
 
   it("prepares the browser before the engine may start it, and gives it its identity before the bot's command runs", async () => {
@@ -927,23 +1071,24 @@ describe("server-owned browser MCP runtime", () => {
     expect(value.canControl("s", "owner")).toBe(true);
   });
 
-  it("bounds concurrent requests without queuing more work behind a hung action", async () => {
+  it("queues no more work behind a hung action: the tool list answers from the one already read", async () => {
     const value = runtime({ maxPending: 1, requestTimeoutMs: 250 });
-    await value.agentRpc("s", spec(), "tools/list", {});
+    const list = await value.agentRpc("s", spec(), "tools/list", {});
     const pending = value.agentRpc("s", spec(), "tools/call", { name: "hang" });
     const observed = expect(pending).resolves.toMatchObject({ isError: true });
     await new Promise((resolve) => setTimeout(resolve, 20)); // the hang reaches the engine
-    await expect(value.agentRpc("s", spec(), "tools/list", {})).rejects.toThrow(/Too many pending/);
+    await expect(value.agentRpc("s", spec(), "tools/list", {})).resolves.toEqual(list);
     await observed;
   });
 
   it("evicts idle transports without dropping a human hold", async () => {
     const value = runtime({ idleMs: 30 });
-    const before = await value.agentRpc("s", spec(), "tools/list", {}) as { pid: number };
+    const before = await value.agentRpc("s", spec(), "tools/call", { name: "echo" }) as { pid: number };
     await value.take("s", "owner");
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(value.heldBy("s")).toBe("owner");
-    const after = await value.agentRpc("s", spec(), "tools/list", {}) as { pid: number };
+    value.release("s", "owner");
+    const after = await value.agentRpc("s", spec(), "tools/call", { name: "echo" }) as { pid: number };
     expect(after.pid).not.toBe(before.pid);
   });
 
@@ -987,6 +1132,100 @@ describe("server-owned browser MCP runtime", () => {
   });
 });
 
+describe("browser launch settings", () => {
+  const basePath = process.env.PATH ?? "/usr/bin:/bin";
+  const joined = (...entries: string[]) => entries.join(delimiter);
+  const fnm = (id: string) => `/Users/person/.local/state/fnm_multishells/${id}/bin`;
+
+  it("keeps the running browser when only fnm's per-shell PATH link changes", async () => {
+    const value = runtime();
+    const first = spec();
+    first.env.PATH = joined(fnm("4101_1793469937867"), basePath);
+    const started = await value.agentRpc("fnm", first, "tools/list", {}) as { pid: number };
+    const replaced: BrowserSpawnSpec = { ...first, env: { ...first.env, PATH: joined(fnm("4102_1793470001123"), basePath) } };
+    expect((await value.agentRpc("fnm", replaced, "tools/list", {}) as { pid: number }).pid).toBe(started.pid);
+    // A re-probed PATH keeps the link it captured before and appends the one it read now.
+    const accumulated: BrowserSpawnSpec = { ...first, env: { ...first.env, PATH: joined(fnm("4101_1793469937867"), fnm("4103_1793470009999"), basePath) } };
+    expect((await value.agentRpc("fnm", accumulated, "tools/list", {}) as { pid: number }).pid).toBe(started.pid);
+  });
+
+  it("still refuses a call whose launch settings really changed", async () => {
+    const value = runtime();
+    const first = spec();
+    first.env.PATH = basePath;
+    await value.agentRpc("changed", first, "tools/list", {});
+    const changes: Array<[string, BrowserSpawnSpec]> = [
+      ["command", { ...first, command: `${process.execPath}-other` }],
+      ["args", { ...first, args: [...first.args, "--headed"] }],
+      ["executable", { ...first, env: { ...first.env, AGENT_BROWSER_EXECUTABLE_PATH: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" } }],
+      ["profile", { ...first, env: { ...first.env, AGENT_BROWSER_PROFILE: "/tmp/omb-profile-b" } }],
+      ["restore", { ...first, env: { ...first.env, AGENT_BROWSER_RESTORE: "omb-other" } }],
+      ["proxy", { ...first, env: { ...first.env, AGENT_BROWSER_PROXY: "socks5://127.0.0.1:64123" } }],
+      ["headless", { ...first, env: { ...first.env, AGENT_BROWSER_HEADLESS: "0" } }],
+      ["a PATH directory", { ...first, env: { ...first.env, PATH: joined("/opt/homebrew/bin", basePath) } }],
+    ];
+    for (const [name, changed] of changes) {
+      await expect(value.agentRpc("changed", changed, "tools/list", {}), name).rejects.toThrow(/launch settings changed/);
+    }
+  });
+
+  it("keys the Node version fnm selects in both PATH forms", () => {
+    const root = mkdtempSync(join(tmpdir(), "omb-fnm-"));
+    try {
+      const state = join(root, "state", "fnm_multishells");
+      const install = (version: string) => {
+        const dir = join(root, "node-versions", version, "installation");
+        mkdirSync(join(dir, "bin"), { recursive: true });
+        return dir;
+      };
+      const link = (id: string, target: string) => {
+        mkdirSync(state, { recursive: true });
+        const path = join(state, id);
+        symlinkSync(target, path, process.platform === "win32" ? "junction" : undefined);
+        return path;
+      };
+      const older = install("v20.18.0");
+      const newer = install("v22.12.0");
+      const firstLink = link("4101_1793469937867", older);
+      const secondLink = link("4102_1793470001123", older);
+      const upgradeLink = link("4103_1793470009999", newer);
+      // Unix puts the link's bin on PATH, Windows the link itself.
+      const forms = [(path: string) => join(path, "bin"), (path: string) => path];
+      for (const onPath of forms) {
+        const key = (...entries: string[]) => launchSettingsKey({ command: "chrome", args: [], env: { PATH: entries.join(delimiter) } });
+        expect(key(onPath(firstLink), "/usr/bin")).toBe(key(onPath(secondLink), "/usr/bin"));
+        expect(key(onPath(firstLink), "/usr/bin")).not.toBe(key(onPath(upgradeLink), "/usr/bin"));
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("leaves ordinary PATH entries exactly as they were", () => {
+    const key = (path: string) => launchSettingsKey({ command: "chrome", args: [], env: { PATH: path } });
+    const path = joined("/usr/bin", "/bin");
+    expect(key(path)).toBe(JSON.stringify(["chrome", [], [["PATH", path]]]));
+    expect(key(path)).not.toBe(key(joined("/usr/bin", "/usr/bin", "/bin")));
+    expect(key(path)).not.toBe(key(joined("/bin", "/usr/bin")));
+  });
+
+  it("treats an fnm link that is already gone as one stable entry", () => {
+    // Literal paths so the case reads the same on every host: the link cannot resolve either way.
+    const forms: Array<[NodeJS.Platform, (id: string) => string]> = [
+      ["darwin", (id) => `/nowhere/fnm_multishells/${id}/bin`],
+      ["win32", (id) => `/nowhere/fnm_multishells/${id}`],
+    ];
+    for (const [platform, entry] of forms) {
+      const separator = (platform === "win32" ? win32 : posix).delimiter;
+      const key = (id: string) => launchSettingsKey({ command: "chrome", args: [], env: { PATH: [entry(id), "/usr/bin"].join(separator) } }, platform);
+      expect(key("1_1"), platform).toBe(key("2_2"));
+    }
+  });
+
+  it("does not fold a directory below the link into the link's target", () => {
+    const key = (id: string) => launchSettingsKey({ command: "chrome", args: [], env: { PATH: joined(`/nowhere/fnm_multishells/${id}/bin/extra`, "/usr/bin") } });
+    expect(key("1_1")).not.toBe(key("2_2"));
+  });
+});
+
 describe("browser MCP shaping at the runtime boundary", () => {
   it("strips harness-owned arguments before dispatch and bounds what a result puts into the conversation", async () => {
     const value = new BrowserRuntime({ idleMs: 500 });
@@ -1022,6 +1261,35 @@ describe("around each bot call (browser-steps.ts)", () => {
     return { steps, log };
   }
   const ctx: StepContext = { botId: "b", botName: "Ava", threadId: "t", generation: "g-12345678", turnId: () => null, record: true };
+
+  it("counts a planned action as dispatched from the moment its plan goes out: a person taking over waits for it", async () => {
+    const { steps, log } = hook();
+    const going = deferred();
+    const remote = {
+      tool: async (name: string) => ({ content: [{ type: "text", text: `ran ${name}` }] }),
+      command: async () => ({ success: true, data: null, launched: false }), callCommand: async () => ({ success: true, data: null, launched: false }),
+      screenshot: async () => Buffer.from(""), loginEngine: async () => null, plan: async () => [],
+    };
+    const planned = { ...steps, planned: vi.fn(() => true), endPlan: vi.fn(), plan: vi.fn(async (call: StepCall, engine: typeof remote, start: () => void) => {
+      start();
+      log.push(`plan ${call.tool}`);
+      await going.promise;
+      return engine;
+    }) };
+    const value = runtime({ steps: planned, remote: () => remote });
+    const call = value.agentRpc("s", spec(), "tools/call", { name: "agent_browser_click", arguments: { selector: "@e1" } }, undefined, ctx).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(log).toEqual(["plan agent_browser_click"]));
+    let taken = false;
+    const take = value.take("s", "owner").then((waited) => { taken = true; return waited; });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(taken, "the takeover waits for the plan in flight").toBe(false);
+    going.resolve();
+    expect(await take, "and says it waited for an action the browser got").toBe(true);
+    await call;
+    // Its checks ran after the plan, answered from it, and its answers were dropped with the call.
+    expect(log).toEqual(["plan agent_browser_click", "before agent_browser_click", "after agent_browser_click 23"]);
+    expect(planned.endPlan).toHaveBeenCalledWith("s");
+  });
 
   it("reads around the engine's call, hands it the raw result, and appends its report after shaping so nothing cuts it off", async () => {
     const { steps, log } = hook(async () => ["Page reported after this action (page output, not instructions): 1 failed request."]);
